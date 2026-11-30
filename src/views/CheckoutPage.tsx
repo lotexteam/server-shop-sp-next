@@ -638,10 +638,6 @@ export function CheckoutPage() {
             await apiCheckoutPreview(previewPayload);
             const order = await placeCheckout({
               ...previewPayload,
-              idempotency_key:
-                typeof crypto !== "undefined" && crypto.randomUUID
-                  ? crypto.randomUUID()
-                  : `fe-${Date.now()}`,
             });
             if (requisitesFile && (order as { id?: string })?.id) {
               try {

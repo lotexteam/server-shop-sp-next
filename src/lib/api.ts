@@ -12,6 +12,70 @@ import { mapStyleName, type MapStyleName } from "@/lib/mapStyles";
 
 const TOKEN_KEY = "server-price-api-token";
 const CART_TOKEN_KEY = "server-price-cart-token";
+const CHECKOUT_IDEMPOTENCY_KEY = "storefront-checkout-idempotency-v1";
+
+type PendingCheckoutIdempotency = { signature: string; key: string };
+let pendingCheckoutIdempotency: PendingCheckoutIdempotency | null = null;
+
+async function checkoutIdempotencyKey(payload: CheckoutPayload): Promise<string> {
+  const payloadSignature = JSON.stringify({ cartToken: getCartToken(), payload });
+  let signature: string;
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payloadSignature));
+    signature = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  } else {
+    let firstHash = 2166136261;
+    let secondHash = 5381;
+    for (let index = 0; index < payloadSignature.length; index += 1) {
+      const code = payloadSignature.charCodeAt(index);
+      firstHash = Math.imul(firstHash ^ code, 16777619);
+      secondHash = Math.imul(secondHash, 33) ^ code;
+    }
+    signature = `${payloadSignature.length}:${(firstHash >>> 0).toString(16)}:${(secondHash >>> 0).toString(16)}`;
+  }
+  if (pendingCheckoutIdempotency?.signature === signature) {
+    return pendingCheckoutIdempotency.key;
+  }
+
+  try {
+    const stored = sessionStorage.getItem(CHECKOUT_IDEMPOTENCY_KEY);
+    if (stored) {
+      const pending = JSON.parse(stored) as PendingCheckoutIdempotency;
+      if (pending.signature === signature && pending.key) {
+        pendingCheckoutIdempotency = pending;
+        return pending.key;
+      }
+    }
+  } catch {
+    // The in-memory key still protects retries when session storage is unavailable.
+  }
+
+  const key = typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `fe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  pendingCheckoutIdempotency = { signature, key };
+  try {
+    sessionStorage.setItem(CHECKOUT_IDEMPOTENCY_KEY, JSON.stringify(pendingCheckoutIdempotency));
+  } catch {
+    // The in-memory key still protects retries when session storage is unavailable.
+  }
+
+  return key;
+}
+
+function clearCheckoutIdempotencyKey(key: string): void {
+  if (pendingCheckoutIdempotency?.key === key) {
+    pendingCheckoutIdempotency = null;
+  }
+  try {
+    const stored = sessionStorage.getItem(CHECKOUT_IDEMPOTENCY_KEY);
+    if (stored && (JSON.parse(stored) as PendingCheckoutIdempotency).key === key) {
+      sessionStorage.removeItem(CHECKOUT_IDEMPOTENCY_KEY);
+    }
+  } catch {
+    // A completed request remains successful when session storage is unavailable.
+  }
+}
 
 export function getAuthToken(): string | null {
   try {
@@ -2459,12 +2523,14 @@ export type CheckoutOrder = {
 };
 
 export async function placeCheckout(payload: CheckoutPayload): Promise<CheckoutOrder> {
-  const fromCartPayload = { ...payload, from_cart: true };
+  const idempotencyKey = payload.idempotency_key || await checkoutIdempotencyKey(payload);
+  const fromCartPayload = { ...payload, from_cart: true, idempotency_key: idempotencyKey };
   delete fromCartPayload.items;
   const res = await request<ApiItem<CheckoutOrder>>("/checkout", {
     method: "POST",
     json: fromCartPayload,
   });
+  clearCheckoutIdempotencyKey(idempotencyKey);
   return res.data;
 }
 
