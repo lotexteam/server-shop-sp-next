@@ -206,6 +206,13 @@ export function FilterSidebar({
     onChange({ ...filters, [key]: next });
   };
 
+  const toggleCategory = (slug: string) => {
+    const next = filters.categories.includes(slug)
+      ? filters.categories.filter((value) => value !== slug)
+      : [slug, ...filters.categories];
+    onChange({ ...filters, categories: next });
+  };
+
   const toggleAttr = (code: string, value: string) => {
     const cur = filters.attributes[code] ?? [];
     const next = cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value];
@@ -257,7 +264,7 @@ export function FilterSidebar({
                   node={c}
                   depth={0}
                   checked={filters.categories}
-                  onToggle={(slug) => toggle("categories", slug)}
+                  onToggle={toggleCategory}
                 />
               ))}
               {categories.length === 0 && (

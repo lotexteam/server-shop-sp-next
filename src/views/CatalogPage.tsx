@@ -67,11 +67,14 @@ function flattenSubs(
   nodes: Array<{ id: string; slug: string; title: string; children?: unknown[] }>,
 ): Array<{ id: string; slug: string; title: string }> {
   const out: Array<{ id: string; slug: string; title: string }> = [];
-  for (const n of nodes) {
-    out.push({ id: n.id, slug: n.slug, title: n.title });
-    if (n.children?.length) {
-      out.push(...flattenSubs(n.children as Array<{ id: string; slug: string; title: string; children?: unknown[] }>));
+  let level = nodes;
+  while (level.length > 0) {
+    const next: Array<{ id: string; slug: string; title: string; children?: unknown[] }> = [];
+    for (const n of level) {
+      out.push({ id: n.id, slug: n.slug, title: n.title });
+      next.push(...((n.children ?? []) as Array<{ id: string; slug: string; title: string; children?: unknown[] }>));
     }
+    level = next;
   }
   return out;
 }
