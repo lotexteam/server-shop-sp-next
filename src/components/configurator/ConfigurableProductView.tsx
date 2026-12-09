@@ -115,8 +115,7 @@ function buildSelectionSignature(selections: ConfiguratorBuild["selections"]): s
 }
 
 function formatPickLabel({ option, qty }: SlotPick): string {
-  const condition = option.condition ? ` (${CONDITION_LABEL[option.condition]})` : "";
-  return `${option.name}${condition} x ${qty}`;
+  return `${option.name} x ${qty}`;
 }
 
 type Props = {
@@ -1236,16 +1235,6 @@ function PlatformPanel({
           <p className="mt-1 text-body-sm font-medium leading-snug text-foreground">
             {label}
           </p>
-          {selected?.condition && (
-            <span
-              className={cn(
-                "mt-1 inline-flex rounded-full px-1.5 py-0.5 text-caption font-medium",
-                CONDITION_TONE[selected.condition],
-              )}
-            >
-              {CONDITION_LABEL[selected.condition]}
-            </span>
-          )}
           {plainText(selected?.shortDescription) && (
             <p className="clamped-text mt-0.5 line-clamp-1 text-caption text-muted-foreground">
               {plainText(selected?.shortDescription)}
@@ -1319,16 +1308,6 @@ function PlatformPanel({
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="block text-body-sm font-semibold">{p.label}</span>
-                      {p.condition && (
-                        <span
-                          className={cn(
-                            "mt-0.5 inline-flex w-fit rounded-full px-1.5 py-0.5 text-caption font-medium",
-                            CONDITION_TONE[p.condition],
-                          )}
-                        >
-                          {CONDITION_LABEL[p.condition]}
-                        </span>
-                      )}
                     </span>
                     <span className="shrink-0 text-body-sm font-semibold tabular-nums">
                       {p.onRequest
@@ -1681,16 +1660,6 @@ function SlotPanel({
                         <span className="block text-body-sm font-semibold">
                           {opt.name || "Без названия"}
                         </span>
-                        {opt.condition && (
-                          <span
-                            className={cn(
-                              "mt-0.5 inline-flex w-fit rounded-full px-1.5 py-0.5 text-caption font-medium",
-                              CONDITION_TONE[opt.condition],
-                            )}
-                          >
-                            {CONDITION_LABEL[opt.condition]}
-                          </span>
-                        )}
                       </span>
                       <span className="shrink-0 text-body-sm font-semibold tabular-nums">
                         {opt.onRequest
