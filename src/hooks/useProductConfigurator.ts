@@ -57,7 +57,8 @@ function findOption(
 
 /**
  * Carry over picks that still exist on the new platform (same product id / sku
- * in a slot with the same attribute code). Missing → default for required slots.
+ * in a slot with the same attribute code). Unavailable picks are removed
+ * without silently selecting a different SKU.
  */
 export function remapSelections(
   prevCfg: ProductConfigurator | null,
@@ -100,17 +101,6 @@ export function remapSelections(
         });
         if (!multi) break;
         if (picks.length >= maxDiff) break;
-      }
-    }
-
-    if (!picks.length) {
-      const def = slot.options.find((o) => o.isDefault);
-      if (def) {
-        picks.push({
-          productId: def.productId,
-          qty: clampQty(slot, Math.max(slot.minQty || 1, 1)),
-          option: def,
-        });
       }
     }
 

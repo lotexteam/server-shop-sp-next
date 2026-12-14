@@ -2,6 +2,13 @@
 
 Разовые скрипты переноса сохранены в истории Git. [Codemod маршрутов](https://github.com/lotexteam/server-shop-sp-next/blob/b50cdbf4adcd565041fa1f7907f1602af648ab59/scripts/codemod-router.mjs) · [Добавление use client](https://github.com/lotexteam/server-shop-sp-next/blob/b50cdbf4adcd565041fa1f7907f1602af648ab59/scripts/add-use-client.mjs)
 
+## 2026-12-14 — перенос выбора между базовыми платформами
+
+При смене платформы конфигуратор сохраняет выбранные комплектующие, которые
+доступны в слотах новой платформы. Недоступные позиции снимаются без
+автоматической подстановки другого default-товара. Поведение совпадает с
+`store-server-next`, `server-shop-sale-next` и `nord-server-next`.
+
 ## 2026-11-20 — перенос SEO-хардненинга store-server-next (аудит 49/F)
 
 Тот же аудит (15 critical / 42 warning) закрыт и на этом скине. Общая причина
