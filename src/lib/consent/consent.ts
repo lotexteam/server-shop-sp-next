@@ -11,7 +11,7 @@
  * lib/analytics/metrica.ts — этот модуль только управляет её запуском.
  */
 
-import { initMetrica } from "@/lib/analytics/metrica";
+import { setMetricaConsent } from "@/lib/analytics/metrica";
 
 import { API_BASE } from "@/lib/api-base";
 import { fetchPublic } from "@/lib/api";
@@ -245,15 +245,17 @@ async function fetchConfig(): Promise<ConsentConfig> {
 }
 
 /**
- * Точка входа вместо прямого initMetrica(). Баннер решает только сторонние
- * сниппеты. Метрика и GTM грузятся сразу: жёсткого требования ждать куки нет.
- * Вызывается один раз из main.tsx до монтирования React.
+ * Точка входа consent-модуля. При включённом баннере Метрика и GTM ждут
+ * согласия на аналитику. Если баннер выключен, сохраняется прежний запуск.
  */
 export async function initConsent(): Promise<void> {
-  void initMetrica();
+  setMetricaConsent(undefined);
   const config = await fetchConfig();
   if (!config.enabled) {
     setState({ phase: "disabled", config });
+    // No consent banner is configured, so retain the storefront's legacy
+    // analytics behavior while still using a single initialization path.
+    setMetricaConsent(true);
     return;
   }
 
@@ -262,11 +264,13 @@ export async function initConsent(): Promise<void> {
     const choice = stored.choice;
     setState({ phase: "decided", config, choice });
     applyChoice(choice);
+    setMetricaConsent(choice.analytics);
     return;
   }
 
   // Нет действующего согласия: баннер покажется, сторонние сниппеты ждут выбора.
   setState({ phase: "pending", config });
+  setMetricaConsent(null);
 }
 
 /** «Принять все» или «Сохранить настройки» из панели (согласие — один раз). */
@@ -279,6 +283,7 @@ export function decideConsent(
   writeStored(choice, state.config);
   setState({ phase: "decided", choice });
   applyChoice(choice);
+  setMetricaConsent(choice.analytics);
   void logConsent(action);
 }
 

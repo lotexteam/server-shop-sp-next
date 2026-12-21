@@ -17,7 +17,7 @@
  */
 
 import { useEffect } from "react";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { trackGtmPageview, trackHit } from "@/lib/analytics/metrica";
 import { formatPageTitle, getCachedSite } from "@/lib/api";
 
@@ -35,9 +35,10 @@ export function usePageMeta(title?: string | null, description?: string | null) 
 /** Отправляет hit при каждом клиентском переходе (включая search-часть URL). */
 export function ClientHead() {
   const pathname = usePathname();
+  const search = useSearchParams().toString();
   useEffect(() => {
     trackHit();
     trackGtmPageview();
-  }, [pathname]);
+  }, [pathname, search]);
   return null;
 }

@@ -67,9 +67,8 @@ export function SiteChrome({
   const showConfiguratorFab =
     !pathname.startsWith("/configurator") && !pathname.startsWith("/product");
 
-  // 152-ФЗ consent module: тот же вызов, что был в main.tsx до монтирования
-  // React — решает, нужен ли cookie-баннер, и запускает аналитику только
-  // при действующем согласии. No-op без API.
+  // Сначала получает настройки согласия, затем разрешает запуск аналитики
+  // по сохранённому выбору или после решения посетителя.
   useEffect(() => {
     void initConsent();
   }, []);
@@ -107,7 +106,9 @@ export function SiteChrome({
                 </Link>
               )}
             </div>
-            <ClientHead />
+            <Suspense fallback={null}>
+              <ClientHead />
+            </Suspense>
           </TooltipProvider>
         </ToastProvider>
       </ShopProvider>

@@ -54,6 +54,9 @@ let config: MetricaConfig | null = null;
 let initStarted = false;
 let configLoaded = false;
 const pendingHits: string[] = [];
+const pendingEcommerce: Record<string, unknown>[] = [];
+const pendingPageviews: Array<{ url: string; title: string }> = [];
+let consentState: "checking" | "pending" | "granted" | "denied" = "checking";
 
 declare global {
   interface Window {
@@ -75,6 +78,7 @@ function container(): unknown[] {
 
 /** Load config from API and initialize the counter once per page lifetime. */
 export async function initMetrica(): Promise<void> {
+  if (consentState !== "granted") return;
   if (initStarted) return;
   initStarted = true;
   try {
@@ -83,10 +87,18 @@ export async function initMetrica(): Promise<void> {
   } catch {
     config = { enabled: false };
   }
+  const rawGtmId = config.gtm_id?.trim().toUpperCase() ?? "";
+  config.gtm_id = /^GTM-[A-Z0-9]+$/.test(rawGtmId) ? rawGtmId : "";
   configLoaded = true;
-  if (!config.enabled || !config.counter_id) pendingHits.length = 0;
+  if (consentState !== "granted") return;
   installGtm(config.gtm_id);
-  if (!config.enabled || !config.counter_id) return;
+  if (!config.enabled || !config.counter_id) {
+    pendingHits.length = 0;
+    pendingEcommerce.length = 0;
+    if (config.gtm_id) pendingPageviews.splice(0).forEach(({ url, title }) => pushPageview(url, title));
+    else pendingPageviews.length = 0;
+    return;
+  }
 
   // Ensure the data container exists before the tag loads.
   void container();
@@ -117,8 +129,33 @@ export async function initMetrica(): Promise<void> {
     defer: Boolean(config.defer),
   };
   if (config.ecommerce !== false) options.ecommerce = containerName();
-  window.ym?.(Number(config.counter_id), "init", options);
-  pendingHits.splice(0).forEach((url) => window.ym?.(Number(config!.counter_id), "hit", url));
+  // A configured GTM container owns counter creation. The storefront still
+  // queues SPA hits and ecommerce into the same data layer for GTM tags.
+  if (!config.gtm_id) {
+    window.ym?.(Number(config.counter_id), "init", options);
+  }
+  pendingHits.splice(0).forEach((url) => {
+    if (config!.gtm_id) pushPageview(url, document.title);
+    else window.ym?.(Number(config!.counter_id), "hit", url);
+  });
+  pendingEcommerce.splice(0).forEach((payload) => container().push({ ecommerce: payload }));
+  if (config.gtm_id) pendingPageviews.splice(0).forEach(({ url, title }) => pushPageview(url, title));
+  else pendingPageviews.length = 0;
+}
+
+/** Called by the consent module before starting analytics. */
+export function setMetricaConsent(allowed: boolean | null | undefined): void {
+  consentState = allowed === undefined ? "checking" : allowed === null ? "pending" : allowed ? "granted" : "denied";
+  if (consentState === "pending" || consentState === "denied") {
+    pendingHits.length = 0;
+    pendingEcommerce.length = 0;
+    pendingPageviews.length = 0;
+    if (consentState === "denied" && config?.counter_id) {
+      window.ym?.(Number(config.counter_id), "destruct");
+    }
+    return;
+  }
+  if (consentState === "granted") void initMetrica();
 }
 
 /**
@@ -131,29 +168,41 @@ function installGtm(rawId?: string): void {
   if (document.querySelector(`script[data-gtm="${id}"]`)) return;
 
   const w = window as unknown as Record<string, unknown>;
-  const layer = (w.dataLayer = (w.dataLayer as unknown[]) || []);
+  const name = containerName();
+  const layer = (Array.isArray(w[name]) ? w[name] : (w[name] = [])) as unknown[];
   layer.push({ "gtm.start": Date.now(), event: "gtm.js" });
 
   const script = document.createElement("script");
   script.async = true;
   script.dataset.gtm = id;
-  script.src = `https://www.googletagmanager.com/gtm.js?id=${id}`;
+  script.src = `https://www.googletagmanager.com/gtm.js?id=${id}${name === "dataLayer" ? "" : `&l=${encodeURIComponent(name)}`}`;
   document.head.insertBefore(script, document.head.firstChild);
 
   const noscript = document.createElement("noscript");
   noscript.dataset.gtm = id;
-  const frame = document.createElement("iframe");
-  frame.src = `https://www.googletagmanager.com/ns.html?id=${id}`;
-  frame.height = "0";
-  frame.width = "0";
-  frame.style.display = "none";
-  frame.style.visibility = "hidden";
-  noscript.appendChild(frame);
-  document.body.insertBefore(noscript, document.body.firstChild);
+  if (name === "dataLayer") {
+    const frame = document.createElement("iframe");
+    frame.src = `https://www.googletagmanager.com/ns.html?id=${id}`;
+    frame.height = "0";
+    frame.width = "0";
+    frame.style.display = "none";
+    frame.style.visibility = "hidden";
+    noscript.appendChild(frame);
+    document.body.insertBefore(noscript, document.body.firstChild);
+  }
 }
 
 /** Low-level push — kept public so new event kinds need no core changes. */
 export function pushEcommerce(payload: Record<string, unknown>): void {
+  if (consentState === "checking") {
+    if (pendingEcommerce.length < 100) pendingEcommerce.push(payload);
+    return;
+  }
+  if (consentState !== "granted") return;
+  if (!configLoaded) {
+    if (pendingEcommerce.length < 100) pendingEcommerce.push(payload);
+    return;
+  }
   if (!config?.enabled || config.ecommerce === false) return;
   container().push({ ecommerce: payload });
 }
@@ -226,23 +275,45 @@ export function purchase(order: PurchaseOrder, products: MetricaProduct[]): void
  */
 export function trackHit(path?: string): void {
   const url = path ?? window.location.pathname + window.location.search;
+  if (consentState === "checking") {
+    if (pendingHits.length < 100) pendingHits.push(url);
+    return;
+  }
+  if (consentState !== "granted") return;
   if (!configLoaded) {
-    pendingHits.push(url);
+    if (pendingHits.length < 100) pendingHits.push(url);
     return;
   }
   if (!config?.enabled || !config.counter_id) return;
+  if (config.gtm_id) return;
   window.ym?.(Number(config.counter_id), "hit", url);
 }
 
 /** Queue a page-view event for GTM on initial render and SPA navigation. */
 export function trackGtmPageview(path?: string): void {
   const url = path ?? window.location.pathname + window.location.search;
-  const layer = (window.dataLayer = window.dataLayer || []);
+  if (consentState === "checking") {
+    if (pendingPageviews.length < 100) pendingPageviews.push({ url, title: document.title });
+    return;
+  }
+  if (consentState !== "granted") return;
+  if (!configLoaded) {
+    if (pendingPageviews.length < 100) pendingPageviews.push({ url, title: document.title });
+    return;
+  }
+  if (!config?.gtm_id) return;
+  pushPageview(url, document.title);
+}
+
+function pushPageview(url: string, title: string): void {
+  const w = window as unknown as Record<string, unknown[]>;
+  const name = containerName();
+  const layer = Array.isArray(w[name]) ? w[name] : (w[name] = []);
   layer.push({
     event: "page_view",
     page_path: url,
     page_location: window.location.href,
-    page_title: document.title,
+    page_title: title,
   });
 }
 
