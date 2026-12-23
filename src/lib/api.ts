@@ -14,15 +14,50 @@ const TOKEN_KEY = "server-price-api-token";
 const CART_TOKEN_KEY = "server-price-cart-token";
 const CHECKOUT_IDEMPOTENCY_KEY = "storefront-checkout-idempotency-v1";
 
-type PendingCheckoutIdempotency = { signature: string; key: string };
+type PendingCheckoutIdempotency = {
+  signature: string;
+  key: string;
+  expectedRevision?: string;
+  revision?: string;
+  requestStarted?: boolean;
+  submittedExpectedTotal?: number | null;
+  attachmentId?: string;
+};
 let pendingCheckoutIdempotency: PendingCheckoutIdempotency | null = null;
 
-async function checkoutIdempotencyKey(payload: CheckoutPayload): Promise<string> {
-  const payloadSignature = JSON.stringify({ cartToken: getCartToken(), payload });
+async function checkoutIdempotencyKey(
+  payload: CheckoutPayload,
+): Promise<PendingCheckoutIdempotency> {
+  const {
+    expected_total: _expectedTotal,
+    cart_revision: _cartRevision,
+    quote_token: _quoteToken,
+    shipping_amount: _shippingAmount,
+    custom_fields: _customFields,
+    order_form_consent: _orderConsent,
+    guest_token: _guestToken,
+    from_cart: _fromCart,
+    items: _items,
+    delivery_meta: _deliveryMeta,
+    ...stablePayload
+  } = payload;
+  const payloadSignature = JSON.stringify({
+    authenticated: Boolean(getAuthToken()),
+    payload: {
+      ...stablePayload,
+      intent_items: payload.intent_items ?? payload.items,
+      delivery_meta: { destination: payload.delivery_meta?.destination },
+    },
+  });
   let signature: string;
   if (typeof crypto !== "undefined" && crypto.subtle) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payloadSignature));
-    signature = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(payloadSignature),
+    );
+    signature = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
   } else {
     let firstHash = 2166136261;
     let secondHash = 5381;
@@ -34,7 +69,7 @@ async function checkoutIdempotencyKey(payload: CheckoutPayload): Promise<string>
     signature = `${payloadSignature.length}:${(firstHash >>> 0).toString(16)}:${(secondHash >>> 0).toString(16)}`;
   }
   if (pendingCheckoutIdempotency?.signature === signature) {
-    return pendingCheckoutIdempotency.key;
+    return pendingCheckoutIdempotency;
   }
 
   try {
@@ -43,24 +78,44 @@ async function checkoutIdempotencyKey(payload: CheckoutPayload): Promise<string>
       const pending = JSON.parse(stored) as PendingCheckoutIdempotency;
       if (pending.signature === signature && pending.key) {
         pendingCheckoutIdempotency = pending;
-        return pending.key;
+        return pending;
       }
     }
   } catch {
     // The in-memory key still protects retries when session storage is unavailable.
   }
 
-  const key = typeof crypto !== "undefined" && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `fe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  pendingCheckoutIdempotency = { signature, key };
+  const key =
+    typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `fe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const pending = {
+    signature,
+    key: payload.idempotency_key || key,
+  };
+  pendingCheckoutIdempotency = pending;
   try {
-    sessionStorage.setItem(CHECKOUT_IDEMPOTENCY_KEY, JSON.stringify(pendingCheckoutIdempotency));
+    sessionStorage.setItem(
+      CHECKOUT_IDEMPOTENCY_KEY,
+      JSON.stringify(pendingCheckoutIdempotency),
+    );
   } catch {
     // The in-memory key still protects retries when session storage is unavailable.
   }
 
-  return key;
+  return pending;
+}
+
+function rememberCheckout(pending: PendingCheckoutIdempotency) {
+  pendingCheckoutIdempotency = pending;
+  try {
+    sessionStorage.setItem(
+      CHECKOUT_IDEMPOTENCY_KEY,
+      JSON.stringify(pendingCheckoutIdempotency),
+    );
+  } catch {
+    // The in-memory key still protects retries when session storage is unavailable.
+  }
 }
 
 function clearCheckoutIdempotencyKey(key: string): void {
@@ -69,7 +124,10 @@ function clearCheckoutIdempotencyKey(key: string): void {
   }
   try {
     const stored = sessionStorage.getItem(CHECKOUT_IDEMPOTENCY_KEY);
-    if (stored && (JSON.parse(stored) as PendingCheckoutIdempotency).key === key) {
+    if (
+      stored &&
+      (JSON.parse(stored) as PendingCheckoutIdempotency).key === key
+    ) {
       sessionStorage.removeItem(CHECKOUT_IDEMPOTENCY_KEY);
     }
   } catch {
@@ -129,11 +187,17 @@ export class StorefrontApiError extends Error {
   code?: string;
   errors?: Record<string, string[]>;
   details?: string[];
+  retryAfterSeconds?: number;
 
   constructor(
     message: string,
     status: number,
-    payload?: { code?: string; errors?: Record<string, string[]>; details?: string[] },
+    payload?: {
+      code?: string;
+      errors?: Record<string, string[]>;
+      details?: string[];
+      retryAfterSeconds?: number;
+    },
   ) {
     super(message);
     this.name = "StorefrontApiError";
@@ -141,6 +205,7 @@ export class StorefrontApiError extends Error {
     this.code = payload?.code;
     this.errors = payload?.errors;
     this.details = payload?.details;
+    this.retryAfterSeconds = payload?.retryAfterSeconds;
   }
 }
 
@@ -155,7 +220,12 @@ let nextPublicGetAt = 0;
 function publicCacheKey(input: RequestInfo | URL): string | null {
   const url = String(input);
   if (!/^https?:\/\//i.test(url)) return null;
-  if (!/(\/settings\/|\/menus\/|\/categories(?:\?|$)|\/consent\/config|\/metrica\/config)/.test(url)) return null;
+  if (
+    !/(\/settings\/|\/menus\/|\/categories(?:\?|$)|\/consent\/config|\/metrica\/config)/.test(
+      url,
+    )
+  )
+    return null;
   return `storefront-public:${url}`;
 }
 
@@ -163,20 +233,40 @@ async function readCachedPublicResponse(key: string): Promise<Response | null> {
   try {
     const raw = sessionStorage.getItem(key);
     if (!raw) return null;
-    const cached = JSON.parse(raw) as { expiresAt: number; status: number; body: string; headers: [string, string][] };
+    const cached = JSON.parse(raw) as {
+      expiresAt: number;
+      status: number;
+      body: string;
+      headers: [string, string][];
+    };
     if (!cached.expiresAt || cached.expiresAt <= Date.now()) {
       sessionStorage.removeItem(key);
       return null;
     }
-    return new Response(cached.body, { status: cached.status, headers: cached.headers });
-  } catch { return null; }
+    return new Response(cached.body, {
+      status: cached.status,
+      headers: cached.headers,
+    });
+  } catch {
+    return null;
+  }
 }
 
 async function cachePublicResponse(key: string, response: Response) {
   if (!response.ok) return;
   try {
-    sessionStorage.setItem(key, JSON.stringify({ expiresAt: Date.now() + PUBLIC_CACHE_TTL_MS, status: response.status, body: await response.clone().text(), headers: Array.from(response.headers.entries()) }));
-  } catch { /* storage is optional */ }
+    sessionStorage.setItem(
+      key,
+      JSON.stringify({
+        expiresAt: Date.now() + PUBLIC_CACHE_TTL_MS,
+        status: response.status,
+        body: await response.clone().text(),
+        headers: Array.from(response.headers.entries()),
+      }),
+    );
+  } catch {
+    /* storage is optional */
+  }
 }
 
 function drainPublicGetQueue() {
@@ -189,10 +279,12 @@ function drainPublicGetQueue() {
 function schedulePublicGet<T>(task: () => Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     publicGetQueue.push(() => {
-      void task().then(resolve, reject).finally(() => {
-        activePublicGets -= 1;
-        drainPublicGetQueue();
-      });
+      void task()
+        .then(resolve, reject)
+        .finally(() => {
+          activePublicGets -= 1;
+          drainPublicGetQueue();
+        });
     });
     drainPublicGetQueue();
   });
@@ -210,7 +302,10 @@ export async function fetchPublic(
   init: RequestInit = {},
 ): Promise<Response> {
   const isGet = (init.method || "GET").toUpperCase() === "GET";
-  const cacheKey = isGet && !new Headers(init.headers).has("Authorization") ? publicCacheKey(input) : null;
+  const cacheKey =
+    isGet && !new Headers(init.headers).has("Authorization")
+      ? publicCacheKey(input)
+      : null;
   if (cacheKey) {
     const cached = await readCachedPublicResponse(cacheKey);
     if (cached) return cached;
@@ -260,8 +355,11 @@ async function request<T>(
   // full-catalog load or rapid filter toggles can still hit the limit.
   const method = (init.method || "GET").toUpperCase();
   if (res.status === 429 && method === "GET") {
-    const retryAfterS = Number(res.headers.get("Retry-After") ?? 0);
-    const waitMs = Math.min(Math.max(retryAfterS > 0 ? retryAfterS * 1000 : 1500, 1500), 15000);
+    const retryAfterS = parseRetryAfterSeconds(res.headers.get("Retry-After"));
+    const waitMs = Math.min(
+      Math.max(retryAfterS != null ? retryAfterS * 1000 : 1500, 1500),
+      15000,
+    );
     await new Promise((resolve) => setTimeout(resolve, waitMs));
     res = await doFetch();
   }
@@ -282,17 +380,20 @@ async function request<T>(
       data?: { errors?: unknown };
     };
     const details = Array.isArray(payload.data?.errors)
-      ? payload.data.errors.filter((value): value is string => typeof value === "string")
+      ? payload.data.errors.filter(
+          (value): value is string => typeof value === "string",
+        )
       : [];
-    const rawMessage = payload.message || details[0] || `Ошибка API (${res.status})`;
-    const fieldMessage = payload.errors?.phone?.[0] || payload.errors?.email?.[0] || "";
-    const message =
-      fieldMessage.includes("already been taken")
-        ? fieldMessage.includes("phone")
-          ? "Этот телефон уже привязан к аккаунту. Войдите или используйте другой номер."
-          : "Этот email уже зарегистрирован. Войдите или восстановите пароль."
-        : rawMessage.includes("users_phone_unique") ||
-            rawMessage.includes("Key (phone)=")
+    const rawMessage =
+      payload.message || details[0] || `Ошибка API (${res.status})`;
+    const fieldMessage =
+      payload.errors?.phone?.[0] || payload.errors?.email?.[0] || "";
+    const message = fieldMessage.includes("already been taken")
+      ? fieldMessage.includes("phone")
+        ? "Этот телефон уже привязан к аккаунту. Войдите или используйте другой номер."
+        : "Этот email уже зарегистрирован. Войдите или восстановите пароль."
+      : rawMessage.includes("users_phone_unique") ||
+          rawMessage.includes("Key (phone)=")
         ? "Этот телефон уже привязан к аккаунту. Войдите или используйте другой номер."
         : rawMessage.includes("users_email_unique") ||
             rawMessage.includes("Key (email)=")
@@ -303,10 +404,22 @@ async function request<T>(
       code: payload.code,
       errors: payload.errors,
       details,
+      retryAfterSeconds:
+        res.status === 429 ? parseRetryAfterSeconds(res.headers.get("Retry-After")) : undefined,
     });
   }
 
   return data as T;
+}
+
+function parseRetryAfterSeconds(value: string | null): number | undefined {
+  if (value == null || value.trim() === "") return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds);
+  const retryAt = Date.parse(value);
+  return Number.isFinite(retryAt)
+    ? Math.max(0, Math.ceil((retryAt - Date.now()) / 1000))
+    : undefined;
 }
 
 /* ── API DTOs ─────────────────────────────────────────── */
@@ -399,20 +512,28 @@ type ApiCategory = {
 /* ── Mappers ──────────────────────────────────────────── */
 
 /** Media URLs from the API can be relative (/storage/...) — resolve against API origin. */
-export function absoluteMediaUrl(url: string | null | undefined): string | null {
+export function absoluteMediaUrl(
+  url: string | null | undefined,
+): string | null {
   if (!url) return null;
   if (/^https?:\/\//i.test(url) || url.startsWith("data:")) return url;
   // Relative /storage/... from API host
-  const origin = API_BASE.replace(/\/api\/v1\/?$/, "") || "http://127.0.0.1:8080";
+  const origin =
+    API_BASE.replace(/\/api\/v1\/?$/, "") || "http://127.0.0.1:8080";
   return `${origin}${url.startsWith("/") ? url : `/${url}`}`;
 }
 
 function mediaImageItems(p: ApiProduct) {
-  return (p.media || []).filter((m) => !m.mime_type || m.mime_type.startsWith("image/"));
+  return (p.media || []).filter(
+    (m) => !m.mime_type || m.mime_type.startsWith("image/"),
+  );
 }
 
 /** Card/list: ~400px thumb. Gallery: full converted webp. */
-function resolveProductImages(p: ApiProduct): { card: string | null; gallery: string[] } {
+function resolveProductImages(p: ApiProduct): {
+  card: string | null;
+  gallery: string[];
+} {
   const items = mediaImageItems(p);
   const galleryFromImages = (p.images || [])
     .map((u) => absoluteMediaUrl(u))
@@ -420,7 +541,9 @@ function resolveProductImages(p: ApiProduct): { card: string | null; gallery: st
   const galleryFromMedia = items
     .map((m) => absoluteMediaUrl(m.urls?.webp || m.urls?.original || m.url))
     .filter((u): u is string => Boolean(u));
-  const gallery = galleryFromImages.length ? galleryFromImages : galleryFromMedia;
+  const gallery = galleryFromImages.length
+    ? galleryFromImages
+    : galleryFromMedia;
 
   const thumbs = items
     .map((m) => absoluteMediaUrl(m.urls?.thumb || m.urls?.webp || m.url))
@@ -431,7 +554,11 @@ function resolveProductImages(p: ApiProduct): { card: string | null; gallery: st
 }
 
 /** Single-segment storefront path. Prefer slug; SKU/id still resolve on the API. */
-export function productPath(p: { slug?: string | null; sku?: string | null; id: string }): string {
+export function productPath(p: {
+  slug?: string | null;
+  sku?: string | null;
+  id: string;
+}): string {
   const key = String(p.slug || p.sku || p.id).trim();
   return `/product/${encodeURIComponent(key)}`;
 }
@@ -445,10 +572,12 @@ export function mapApiProduct(p: ApiProduct): Product {
   // на categories[0] нужен для старых ответов/кэшей без флага.
   const primary = attached.find((c) => c.is_primary) ?? attached[0] ?? null;
   const primaryCategorySlug = primary?.slug ?? null;
-  const categorySlugs = [...new Set([
-    ...attached.map((c) => c.slug),
-    ...(p.shipping_category_slugs || []),
-  ])];
+  const categorySlugs = [
+    ...new Set([
+      ...attached.map((c) => c.slug),
+      ...(p.shipping_category_slugs || []),
+    ]),
+  ];
   const category = primaryCategorySlug ?? categorySlugs[0] ?? "";
   const categoryTitle = (primary?.name || "").trim();
   const { card, gallery } = resolveProductImages(p);
@@ -466,12 +595,19 @@ export function mapApiProduct(p: ApiProduct): Product {
     image: card || placeholder,
     images: gallery.length ? gallery : undefined,
     price: display == null ? null : Number(display),
-    oldPrice: compare != null && display != null && compare > display ? Number(compare) : null,
-     onRequest: p.price?.is_on_request === true,
-     status: p.status ?? null,
-     configuratorStatus: p.status_configurator ?? null,
+    oldPrice:
+      compare != null && display != null && compare > display
+        ? Number(compare)
+        : null,
+    onRequest: p.price?.is_on_request === true,
+    status: p.status ?? null,
+    configuratorStatus: p.status_configurator ?? null,
     condition: p.is_new ? "new" : "used",
-    badges: p.price?.on_sale ? ["Скидка"] : p.is_configurable ? ["Конфигуратор"] : undefined,
+    badges: p.price?.on_sale
+      ? ["Скидка"]
+      : p.is_configurable
+        ? ["Конфигуратор"]
+        : undefined,
     specs: (() => {
       const fromAttrs = (p.attributes || [])
         .filter((a) => a.type !== "file" && a.type !== "product")
@@ -564,7 +700,9 @@ export function mapApiCategory(c: ApiCategory): Category {
 
 /** Поиск через серверный эндпоинт (порядок релевантности бэка). */
 export async function searchProductsApi(q: string): Promise<Product[]> {
-  const res = await request<ApiItem<ApiProduct[]>>(`/search?q=${encodeURIComponent(q)}`);
+  const res = await request<ApiItem<ApiProduct[]>>(
+    `/search?q=${encodeURIComponent(q)}`,
+  );
   return (res.data || []).map(mapApiProduct);
 }
 
@@ -656,7 +794,12 @@ export async function fetchProducts(params?: {
   attr?: Record<string, string[]>;
   attr_ranges?: Record<string, { min?: number; max?: number }>;
   sort?: "price-asc" | "price-desc" | "search";
-}): Promise<{ items: Product[]; total: number; page: number; lastPage: number }> {
+}): Promise<{
+  items: Product[];
+  total: number;
+  page: number;
+  lastPage: number;
+}> {
   const qs = new URLSearchParams();
   // Server caps per_page at 100 (was 500 before 2026-10-24) — stay at the cap.
   qs.set("per_page", String(params?.per_page ?? 100));
@@ -672,7 +815,8 @@ export async function fetchProducts(params?: {
     ...(params?.brand_ids ?? []),
   ];
   for (const id of brandIds) qs.append("filter[brand_id][]", id);
-  if (params?.is_new != null) qs.set("filter[is_new]", params.is_new ? "1" : "0");
+  if (params?.is_new != null)
+    qs.set("filter[is_new]", params.is_new ? "1" : "0");
   if (params?.on_sale) qs.set("filter[on_sale]", "1");
   if (params?.sort) qs.set("sort", params.sort);
   if (params?.attr) {
@@ -682,8 +826,10 @@ export async function fetchProducts(params?: {
   }
   if (params?.attr_ranges) {
     for (const [code, range] of Object.entries(params.attr_ranges)) {
-      if (range.min != null) qs.set(`filter[attr][${code}][min]`, String(range.min));
-      if (range.max != null) qs.set(`filter[attr][${code}][max]`, String(range.max));
+      if (range.min != null)
+        qs.set(`filter[attr][${code}][min]`, String(range.min));
+      if (range.max != null)
+        qs.set(`filter[attr][${code}][max]`, String(range.max));
     }
   }
 
@@ -707,10 +853,13 @@ export async function fetchProduct(idOrSlug: string): Promise<Product | null> {
   }
   if (!key) return null;
   try {
-    const res = await request<ApiItem<ApiProduct>>(`/products/${encodeURIComponent(key)}`);
+    const res = await request<ApiItem<ApiProduct>>(
+      `/products/${encodeURIComponent(key)}`,
+    );
     return res.data ? mapApiProduct(res.data) : null;
   } catch (error) {
-    if (error instanceof StorefrontApiError && error.status === 429) return null;
+    if (error instanceof StorefrontApiError && error.status === 429)
+      return null;
     try {
       const { items } = await fetchProducts({ q: key, per_page: 50 });
       return (
@@ -778,12 +927,16 @@ export interface CatalogFacetParams {
  * значение со всеми критериями, кроме выбора в самом блоке (disjunctive),
  * поэтому в одном блоке можно свободно менять выбор без обнуления.
  */
-export async function fetchCatalogFilters(params?: CatalogFacetParams): Promise<CatalogFilterAttr[]> {
+export async function fetchCatalogFilters(
+  params?: CatalogFacetParams,
+): Promise<CatalogFilterAttr[]> {
   const qs = new URLSearchParams();
   if (params?.q) qs.set("q", params.q);
-  for (const id of params?.category_ids ?? []) qs.append("filter[category_id][]", id);
+  for (const id of params?.category_ids ?? [])
+    qs.append("filter[category_id][]", id);
   for (const id of params?.brand_ids ?? []) qs.append("filter[brand_id][]", id);
-  if (params?.is_new != null) qs.set("filter[is_new]", params.is_new ? "1" : "0");
+  if (params?.is_new != null)
+    qs.set("filter[is_new]", params.is_new ? "1" : "0");
   if (params?.attr) {
     for (const [code, vals] of Object.entries(params.attr)) {
       for (const v of vals) qs.append(`filter[attr][${code}][]`, v);
@@ -791,8 +944,10 @@ export async function fetchCatalogFilters(params?: CatalogFacetParams): Promise<
   }
   if (params?.attr_ranges) {
     for (const [code, range] of Object.entries(params.attr_ranges)) {
-      if (range.min != null) qs.set(`filter[attr][${code}][min]`, String(range.min));
-      if (range.max != null) qs.set(`filter[attr][${code}][max]`, String(range.max));
+      if (range.min != null)
+        qs.set(`filter[attr][${code}][min]`, String(range.min));
+      if (range.max != null)
+        qs.set(`filter[attr][${code}][max]`, String(range.max));
     }
   }
   const search = qs.toString();
@@ -809,12 +964,17 @@ export async function fetchCategories(tree = true): Promise<Category[]> {
   return (res.data || []).map(mapApiCategory);
 }
 
-export async function fetchProductIdBySlug(slug: string): Promise<string | null> {
+export async function fetchProductIdBySlug(
+  slug: string,
+): Promise<string | null> {
   try {
-    const res = await request<ApiItem<ApiProduct>>(`/products/${encodeURIComponent(slug)}`);
+    const res = await request<ApiItem<ApiProduct>>(
+      `/products/${encodeURIComponent(slug)}`,
+    );
     return res.data?.id ?? null;
   } catch (error) {
-    if (error instanceof StorefrontApiError && error.status === 429) return null;
+    if (error instanceof StorefrontApiError && error.status === 429)
+      return null;
     // list search fallback
     try {
       const { items } = await fetchProducts({ q: slug, per_page: 50 });
@@ -963,8 +1123,10 @@ function mapSite(raw?: ApiSitePayload | null): ShopSite {
     })),
     vatPriceHint: String(raw?.vat_price_hint || "").trim() || "с НДС 5%",
     vatTotalLabel:
-      String(raw?.vat_total_label || "").trim() || "Итоговая стоимость (НДС 5% включён)",
-    pdfThanks: String(raw?.pdf_thanks || "").trim() || "Благодарим за сотрудничество!",
+      String(raw?.vat_total_label || "").trim() ||
+      "Итоговая стоимость (НДС 5% включён)",
+    pdfThanks:
+      String(raw?.pdf_thanks || "").trim() || "Благодарим за сотрудничество!",
     pdfFooter: raw?.pdf_footer ? String(raw.pdf_footer).trim() || null : null,
     brandPrimary: String(raw?.brand_primary || "").trim() || "#4A22CE",
     brandAccent: String(raw?.brand_accent || "").trim() || "#F55688",
@@ -986,7 +1148,8 @@ export function formatPageTitle(
   const suffix = (site?.titleSuffix || site?.brand || site?.title || "").trim();
   const pageTitle = (page || "").trim();
   if (!pageTitle) return home;
-  if (!suffix || pageTitle === home || pageTitle.includes(suffix)) return pageTitle;
+  if (!suffix || pageTitle === home || pageTitle.includes(suffix))
+    return pageTitle;
   return `${pageTitle} — ${suffix}`;
 }
 
@@ -1049,13 +1212,16 @@ export async function fetchContacts(): Promise<ShopContacts> {
         work_hours?: string | null;
         phones?: string[];
         emails?: string[];
-        socials?: Array<{
-          label?: string | null;
-          name?: string | null;
-          title?: string | null;
-          url?: string | null;
-          href?: string | null;
-        } | string> | null;
+        socials?: Array<
+          | {
+              label?: string | null;
+              name?: string | null;
+              title?: string | null;
+              url?: string | null;
+              href?: string | null;
+            }
+          | string
+        > | null;
         topbar?: { delivery?: string | null; warranty?: string | null };
         footer?: {
           brand?: string | null;
@@ -1093,9 +1259,7 @@ export async function fetchContacts(): Promise<ShopContacts> {
     const d = res.data || {};
     const phone = d.phone || d.phones?.[0] || null;
     const email = d.email || d.emails?.[0] || null;
-    const phoneRaw =
-      d.phone_raw ||
-      (phone ? phone.replace(/\D+/g, "") : null);
+    const phoneRaw = d.phone_raw || (phone ? phone.replace(/\D+/g, "") : null);
     const org = d.organization || {};
     const site = mapSite(d.site);
     if (site.title || site.brand) siteCache = site;
@@ -1115,9 +1279,16 @@ export async function fetchContacts(): Promise<ShopContacts> {
           }
           const href = String(item.url || item.href || "").trim();
           if (!href) return null;
-          return { label: String(item.label || item.name || item.title || "").trim() || href, href };
+          return {
+            label:
+              String(item.label || item.name || item.title || "").trim() ||
+              href,
+            href,
+          };
         })
-        .filter((item): item is { label: string; href: string } => item !== null),
+        .filter(
+          (item): item is { label: string; href: string } => item !== null,
+        ),
       topbar: {
         delivery: d.topbar?.delivery ?? null,
         warranty: d.topbar?.warranty ?? null,
@@ -1149,7 +1320,10 @@ export async function fetchContacts(): Promise<ShopContacts> {
         lng: d.yandex_map?.center?.lng ?? null,
         zoom: d.yandex_map?.zoom ?? 10,
       },
-      mapEmbed: typeof d.map_embed === "string" && d.map_embed.trim() ? d.map_embed : null,
+      mapEmbed:
+        typeof d.map_embed === "string" && d.map_embed.trim()
+          ? d.map_embed
+          : null,
       mapProvider: d.map_provider === "maplibre" ? "maplibre" : "iframe",
       maplibre: {
         lat:
@@ -1370,15 +1544,21 @@ export async function changeAccountPassword(
 }
 
 export async function requestEmailChangeCode(email: string): Promise<string> {
-  const res = await request<ApiItem<{ message?: string }>>("/auth/email/change-code", {
-    method: "POST",
-    auth: true,
-    json: { email },
-  });
+  const res = await request<ApiItem<{ message?: string }>>(
+    "/auth/email/change-code",
+    {
+      method: "POST",
+      auth: true,
+      json: { email },
+    },
+  );
   return res.data?.message || "Код отправлен на новый email.";
 }
 
-export async function changeAccountEmail(email: string, code: string): Promise<ApiAuthUser> {
+export async function changeAccountEmail(
+  email: string,
+  code: string,
+): Promise<ApiAuthUser> {
   const res = await request<ApiItem<ApiAuthUser>>("/auth/email", {
     method: "POST",
     auth: true,
@@ -1393,8 +1573,7 @@ export async function forgotPassword(email: string): Promise<string> {
     { method: "POST", json: { email } },
   );
   return (
-    res.data?.message ||
-    "Если аккаунт существует, код отправлен на почту."
+    res.data?.message || "Если аккаунт существует, код отправлен на почту."
   );
 }
 
@@ -1449,8 +1628,17 @@ export type HomeHero = {
   stats: HomeStat[];
 };
 
-export type HomeBanner = { title: string; subtitle: string; cta: string; href: string };
-export type HomeSectionText = { eyebrow: string; title: string; action: string };
+export type HomeBanner = {
+  title: string;
+  subtitle: string;
+  cta: string;
+  href: string;
+};
+export type HomeSectionText = {
+  eyebrow: string;
+  title: string;
+  action: string;
+};
 
 /** Фрагмент текста из cms.home texts[].segments: href делает слово кликабельным */
 export type HomeTextSegment = {
@@ -1534,7 +1722,8 @@ export async function fetchHomeContent(): Promise<HomeContent> {
     raw: {},
   };
   try {
-    const res = await request<ApiItem<Record<string, unknown>>>("/settings/home");
+    const res =
+      await request<ApiItem<Record<string, unknown>>>("/settings/home");
     const d = res.data || {};
     const why = (d.why_story || d.whyStory || {}) as {
       slides?: Array<Record<string, unknown>>;
@@ -1543,7 +1732,9 @@ export async function fetchHomeContent(): Promise<HomeContent> {
       .map((s, i) => {
         const accentRaw = String(s.accent || "primary");
         const accent =
-          accentRaw === "accent" || accentRaw === "success" ? accentRaw : "primary";
+          accentRaw === "accent" || accentRaw === "success"
+            ? accentRaw
+            : "primary";
         const points = Array.isArray(s.points)
           ? (s.points as Array<Record<string, unknown>>).map((p) => ({
               icon: String(p.icon || "Check"),
@@ -1585,11 +1776,15 @@ export async function fetchHomeContent(): Promise<HomeContent> {
       unknown
     >;
 
-    const topbar = (d.topbar && typeof d.topbar === "object" ? d.topbar : {}) as {
+    const topbar = (
+      d.topbar && typeof d.topbar === "object" ? d.topbar : {}
+    ) as {
       lines?: unknown;
     };
     const textsMap =
-      d.texts_map && typeof d.texts_map === "object" && !Array.isArray(d.texts_map)
+      d.texts_map &&
+      typeof d.texts_map === "object" &&
+      !Array.isArray(d.texts_map)
         ? (d.texts_map as Record<string, unknown>)
         : {};
     // Полный список текстовых кодов с href (href в texts_map не попадает)
@@ -1604,12 +1799,10 @@ export async function fetchHomeContent(): Promise<HomeContent> {
       const rawSegs = row?.segments;
       if (!code || !Array.isArray(rawSegs)) continue;
       const segs = (rawSegs as Array<Record<string, unknown>>)
-        .map(
-          (s): HomeTextSegment => ({
-            text: s?.text == null ? "" : String(s.text),
-            href: String(s?.href ?? "").trim() || undefined,
-          }),
-        )
+        .map((s): HomeTextSegment => ({
+          text: s?.text == null ? "" : String(s.text),
+          href: String(s?.href ?? "").trim() || undefined,
+        }))
         .filter((s) => s.text !== "" || s.href);
       if (segs.length) textSegments[code] = segs;
     }
@@ -1655,7 +1848,10 @@ export async function fetchHomeContent(): Promise<HomeContent> {
       titleSuffix: pick(heroRaw.title_suffix, "hero.title_suffix"),
       subtitle: pick(heroRaw.subtitle, "hero.subtitle"),
       ctaCatalog: textLabel(heroRaw.cta_catalog, "hero.cta_catalog"),
-      ctaConfigurator: textLabel(heroRaw.cta_configurator, "hero.cta_configurator"),
+      ctaConfigurator: textLabel(
+        heroRaw.cta_configurator,
+        "hero.cta_configurator",
+      ),
       ctaCatalogHref: textHref("hero.cta_catalog"),
       ctaConfiguratorHref: textHref("hero.cta_configurator"),
       scrollHint: pick(heroRaw.scroll_hint, "hero.scroll_hint"),
@@ -1704,11 +1900,18 @@ export async function fetchHomeContent(): Promise<HomeContent> {
       return "";
     };
     // Keep index 0/1 — empty slot means hide, do not compact
-    const topbarLines = [lineFromMap("topbar.line_0", 0), lineFromMap("topbar.line_1", 1)];
-    const footer = (d.footer && typeof d.footer === "object" ? d.footer : {}) as {
+    const topbarLines = [
+      lineFromMap("topbar.line_0", 0),
+      lineFromMap("topbar.line_1", 1),
+    ];
+    const footer = (
+      d.footer && typeof d.footer === "object" ? d.footer : {}
+    ) as {
       about?: unknown;
     };
-    const footerAbout = footer.about ? String(footer.about).trim() || null : null;
+    const footerAbout = footer.about
+      ? String(footer.about).trim() || null
+      : null;
 
     const logoRaw = String(textsMap.logo || "").trim();
 
@@ -1718,7 +1921,7 @@ export async function fetchHomeContent(): Promise<HomeContent> {
       hero,
       banner,
       sections,
-      logoUrl: absoluteMediaUrl(logoRaw) || (logoRaw || null),
+      logoUrl: absoluteMediaUrl(logoRaw) || logoRaw || null,
       footerAbout,
       faq,
       reviews,
@@ -1753,7 +1956,12 @@ export type CommerceMethod = {
   driver?: string;
   delivery_category_id?: string | null;
   /** Категория доставки на витрине: визуальная группа типов; null = отдельный тип. */
-  delivery_category?: { id: string; slug: string; name: string; sort_order?: number } | null;
+  delivery_category?: {
+    id: string;
+    slug: string;
+    name: string;
+    sort_order?: number;
+  } | null;
   sort_order?: number;
   min_amount?: number | string | null;
   max_amount?: number | string | null;
@@ -1783,9 +1991,13 @@ export type DeliveryCategoryNode = {
   children?: DeliveryCategoryNode[];
 };
 
-export async function fetchDeliveryCategories(): Promise<DeliveryCategoryNode[]> {
+export async function fetchDeliveryCategories(): Promise<
+  DeliveryCategoryNode[]
+> {
   try {
-    const res = await request<ApiItem<DeliveryCategoryNode[]>>("/delivery-categories");
+    const res = await request<ApiItem<DeliveryCategoryNode[]>>(
+      "/delivery-categories",
+    );
     return res.data || [];
   } catch {
     return [];
@@ -1824,7 +2036,9 @@ export async function quoteShipping(payload: {
     // Конфигурация Dellin: если в котировке присутствует build,
     // checkout обязан передать те же selections → items_hash_v2.
     // Иначе токен выдаётся build-agnostic (только product+qty).
-    build?: { selections: Array<{ slot_id: string; product_id: string; qty: number }> } | null;
+    build?: {
+      selections: Array<{ slot_id: string; product_id: string; qty: number }>;
+    } | null;
   }>;
   destination?: {
     city?: string;
@@ -1845,12 +2059,12 @@ export async function quoteShipping(payload: {
 /** Привязать Dellin quote_token к составу сборок корзины (items_hash_v2).
  * Без build в котировке токен build-agnostic — checkout со сборкой
  * примет токен, но цена Dellin может не учесть вес комплектующих. */
-export function shippingItemsWithBuilds(
-  items: Array<ServerCartItem>,
-): Array<{
+export function shippingItemsWithBuilds(items: Array<ServerCartItem>): Array<{
   product_id: string;
   qty: number;
-  build?: { selections: Array<{ slot_id: string; product_id: string; qty: number }> } | null;
+  build?: {
+    selections: Array<{ slot_id: string; product_id: string; qty: number }>;
+  } | null;
 }> {
   return items
     .filter((i) => i.price_kind !== "warranty" && i.product_id)
@@ -1858,13 +2072,25 @@ export function shippingItemsWithBuilds(
       const result: {
         product_id: string;
         qty: number;
-        build?: { selections: Array<{ slot_id: string; product_id: string; qty: number }> };
+        build?: {
+          selections: Array<{
+            slot_id: string;
+            product_id: string;
+            qty: number;
+          }>;
+        };
       } = {
         product_id: i.product_id || "",
         qty: i.qty,
       };
       if (i.build?.selections?.length) {
-        result.build = i.build as { selections: Array<{ slot_id: string; product_id: string; qty: number }> };
+        result.build = i.build as {
+          selections: Array<{
+            slot_id: string;
+            product_id: string;
+            qty: number;
+          }>;
+        };
       }
       return result;
     });
@@ -1891,7 +2117,9 @@ export async function searchDellinCities(q: string): Promise<DellinCity[]> {
   }
 }
 
-export async function searchDellinTerminals(city?: string): Promise<DellinTerminal[]> {
+export async function searchDellinTerminals(
+  city?: string,
+): Promise<DellinTerminal[]> {
   try {
     const qs = city ? `?city=${encodeURIComponent(city)}` : "";
     const res = await request<ApiItem<DellinTerminal[]>>(
@@ -1922,7 +2150,12 @@ type ApiBlogPost = {
   excerpt?: string | null;
   body_markdown?: string | null;
   published_at?: string | null;
-  category?: { id?: string; name?: string; slug?: string; code?: string } | null;
+  category?: {
+    id?: string;
+    name?: string;
+    slug?: string;
+    code?: string;
+  } | null;
   author?: { id?: string; name?: string } | null;
   hide_author?: boolean | null;
   cover?: { url?: string; path?: string } | string | null;
@@ -1980,7 +2213,9 @@ export async function fetchBlogPost(
   slug: string,
 ): Promise<(Article & { bodyMarkdown?: string }) | null> {
   try {
-    const res = await request<ApiItem<ApiBlogPost>>(`/blog-posts/${encodeURIComponent(slug)}`);
+    const res = await request<ApiItem<ApiBlogPost>>(
+      `/blog-posts/${encodeURIComponent(slug)}`,
+    );
     if (!res.data) return null;
     return {
       ...mapApiArticle(res.data),
@@ -1993,16 +2228,34 @@ export async function fetchBlogPost(
 
 /* ── Checkout ─────────────────────────────────────────── */
 
+export type CheckoutField = {
+  code: string;
+  label: string;
+  type: string;
+  required: boolean;
+  options: Array<{ label: string; value: string }>;
+};
+
+export async function fetchCheckoutFields(): Promise<CheckoutField[]> {
+  const result = await request<ApiItem<CheckoutField[]>>("/checkout/fields");
+  return result.data ?? [];
+}
+
 export type CheckoutPayload = {
   from_cart?: boolean;
+  cart_revision?: string;
+  expected_total?: number;
   guest_token?: string | null;
   items?: Array<{
     product_id: string;
     qty: number;
     price_kind?: string;
-    build?: { selections: Array<{ slot_id: string; product_id: string; qty: number }> };
+    build?: {
+      selections: Array<{ slot_id: string; product_id: string; qty: number }>;
+    };
     warranty_snapshot?: Record<string, unknown> | null;
   }>;
+  intent_items?: CheckoutIntentItem[];
   customer_name: string;
   customer_email: string;
   customer_phone?: string;
@@ -2022,14 +2275,54 @@ export type CheckoutPayload = {
   billing_address_id?: string;
   /** B2B requisites from the customer's legal-entity book */
   legal_entity_id?: string;
+  requisites_attachment_id?: string;
   delivery_meta?: Record<string, unknown>;
   quote_token?: string;
   customer_comment?: string;
   customer_type?: "individual" | "legal";
   idempotency_key?: string;
   /** Registered custom fields only (e.g. metrica_client_id); unknown are dropped server-side. */
-  custom_fields?: Record<string, string>;
+  custom_fields?: Record<string, string | string[]>;
+  order_form_consent?: {
+    accepted: true;
+    policy_version: string;
+    visitor_id: string;
+    page_url: string;
+  };
 };
+
+export type CheckoutIntentItem = {
+  product_id: string;
+  qty: number;
+  price_kind: "price" | "configurator";
+  build?: {
+    selections: Array<{ slot_id: string; product_id: string; qty: number }>;
+  };
+  warranty_snapshot?: Record<string, unknown>;
+};
+
+export async function checkoutIntentItems(
+  lines: CartLine[],
+): Promise<CheckoutIntentItem[]> {
+  return Promise.all(
+    lines.map(async (line) => {
+      const productId = await resolveCartLineProductId(line.product);
+      if (!productId) {
+        throw new Error(`Товар «${line.product.title}» не найден в каталоге`);
+      }
+
+      return {
+        product_id: productId,
+        qty: line.qty,
+        price_kind: line.priceKind ?? (line.build ? "configurator" : "price"),
+        ...(line.build ? { build: line.build } : {}),
+        ...(line.warranty?.isPaid
+          ? { warranty_snapshot: line.warranty.snapshot }
+          : {}),
+      };
+    }),
+  );
+}
 
 /* ── Warranty ─────────────────────────────────────────── */
 
@@ -2056,7 +2349,13 @@ type ApiWarrantyOption = {
   eligible?: boolean;
   kind?: string;
   is_paid?: boolean;
-  term?: { id?: string; name?: string; months?: number; coefficient?: number; markup_percent?: number };
+  term?: {
+    id?: string;
+    name?: string;
+    months?: number;
+    coefficient?: number;
+    markup_percent?: number;
+  };
   package?: { id?: string; name?: string };
   total_months?: number | null;
   coverage_base_display?: number | null;
@@ -2083,13 +2382,16 @@ function mapWarrantyOption(row: ApiWarrantyOption): WarrantyOption | null {
     months: row.total_months ?? row.term?.months ?? null,
     price: Number(row.warranty_price_display ?? 0),
     coverageBase:
-      row.coverage_base_display == null ? null : Number(row.coverage_base_display),
+      row.coverage_base_display == null
+        ? null
+        : Number(row.coverage_base_display),
     coefficient: Number(row.coefficient ?? row.term?.coefficient ?? 1),
     markupPercent:
       row.term?.markup_percent == null ? null : Number(row.term.markup_percent),
     notes: Array.isArray(row.notes) ? row.notes.filter(Boolean) : [],
     excludes: Array.isArray(row.excludes) ? row.excludes : [],
-    snapshot: row.snapshot && typeof row.snapshot === "object" ? row.snapshot : null,
+    snapshot:
+      row.snapshot && typeof row.snapshot === "object" ? row.snapshot : null,
     serviceProductId: row.service_product_id || null,
     lineName: row.line_name || row.term?.name || "Гарантия",
   };
@@ -2097,7 +2399,9 @@ function mapWarrantyOption(row: ApiWarrantyOption): WarrantyOption | null {
 
 export async function fetchWarrantyOptions(
   idOrSlug: string,
-  build?: { selections: Array<{ slot_id: string; product_id: string; qty: number }> } | null,
+  build?: {
+    selections: Array<{ slot_id: string; product_id: string; qty: number }>;
+  } | null,
 ): Promise<WarrantyOption[]> {
   try {
     const qs = new URLSearchParams();
@@ -2194,7 +2498,9 @@ function platformLabel(name: string): string {
   return name.replace(/^Сервер\s+/i, "").trim() || name;
 }
 
-function configuratorCondition(isNew?: boolean): Product["condition"] | undefined {
+function configuratorCondition(
+  isNew?: boolean,
+): Product["condition"] | undefined {
   if (isNew == null) return undefined;
   return isNew ? "new" : "used";
 }
@@ -2208,7 +2514,10 @@ export async function fetchProductConfigurator(
         product_id: string;
         name?: string;
         slug?: string;
-        price_configurator?: { display?: number | null; is_on_request?: boolean };
+        price_configurator?: {
+          display?: number | null;
+          is_on_request?: boolean;
+        };
         platforms?: Array<{
           id: string;
           sku?: string;
@@ -2244,7 +2553,10 @@ export async function fetchProductConfigurator(
               on_request?: boolean;
               price_configurator_display?: number | null;
               status?: ProductStatus | null;
-              filter_values?: Record<string, Array<{ value?: string; label?: string } | string>>;
+              filter_values?: Record<
+                string,
+                Array<{ value?: string; label?: string } | string>
+              >;
             } | null;
           }>;
           /** Some resources nest products at top level */
@@ -2258,7 +2570,10 @@ export async function fetchProductConfigurator(
             price_configurator_display?: number | null;
             status?: ProductStatus | null;
             is_default?: boolean;
-            filter_values?: Record<string, Array<{ value?: string; label?: string } | string>>;
+            filter_values?: Record<
+              string,
+              Array<{ value?: string; label?: string } | string>
+            >;
           }>;
         }>;
         filters?: Array<{
@@ -2293,8 +2608,11 @@ export async function fetchProductConfigurator(
           name,
           condition: configuratorCondition(p.is_new),
           shortDescription: p.short_description ?? null,
-           price: p.price_configurator_display == null ? null : Number(p.price_configurator_display),
-           status: p.status ?? null,
+          price:
+            p.price_configurator_display == null
+              ? null
+              : Number(p.price_configurator_display),
+          status: p.status ?? null,
           onRequest: p.on_request === true,
           isDefault: Boolean(p.is_default),
           label: platformLabel(name),
@@ -2319,10 +2637,10 @@ export async function fetchProductConfigurator(
               sku: p.sku,
               name: p.name,
               is_new: p.is_new,
-               on_request: p.on_request,
-               price_configurator_display: p.price_configurator_display,
-               status: p.status,
-               filter_values: p.filter_values,
+              on_request: p.on_request,
+              price_configurator_display: p.price_configurator_display,
+              status: p.status,
+              filter_values: p.filter_values,
             },
           }));
       return {
@@ -2367,11 +2685,11 @@ export async function fetchProductConfigurator(
               name: prod?.name || prod?.sku || "Без названия",
               sku: prod?.sku,
               condition: configuratorCondition(prod?.is_new),
-               price:
-                 prod?.price_configurator_display == null
-                   ? null
-                   : Number(prod.price_configurator_display),
-               status: prod?.status ?? null,
+              price:
+                prod?.price_configurator_display == null
+                  ? null
+                  : Number(prod.price_configurator_display),
+              status: prod?.status ?? null,
               onRequest: prod?.on_request === true,
               isDefault: Boolean(w.is_default),
               minQty,
@@ -2396,17 +2714,19 @@ export async function fetchProductConfigurator(
         min: f.min == null ? undefined : Number(f.min),
         max: f.max == null ? undefined : Number(f.max),
         step: f.step == null ? undefined : Number(f.step),
-        numeric_values: Array.isArray(f.numeric_values) ? f.numeric_values.map(String) : undefined,
+        numeric_values: Array.isArray(f.numeric_values)
+          ? f.numeric_values.map(String)
+          : undefined,
       }));
 
     return {
       productId: data.product_id,
       name: data.name,
       slug: data.slug,
-       basePrice:
-         data.price_configurator?.display == null
-           ? null
-           : Number(data.price_configurator.display),
+      basePrice:
+        data.price_configurator?.display == null
+          ? null
+          : Number(data.price_configurator.display),
       platforms,
       slots: slots.sort((a, b) => a.sortOrder - b.sortOrder),
       filters,
@@ -2455,9 +2775,13 @@ export async function downloadConfiguratorPdf(
     // Бэкенд отвечает JSON-ошибкой (422 — невалидная сборка/гарантия).
     let message = "Не удалось сформировать PDF";
     try {
-      const data = (await res.json()) as { message?: string; errors?: string[] };
+      const data = (await res.json()) as {
+        message?: string;
+        errors?: string[];
+      };
       if (data?.message) message = data.message;
-      if (data?.errors?.length) message = `${message}: ${data.errors.join(", ")}`;
+      if (data?.errors?.length)
+        message = `${message}: ${data.errors.join(", ")}`;
     } catch {
       /* тело не JSON — оставляем общий текст */
     }
@@ -2468,7 +2792,8 @@ export async function downloadConfiguratorPdf(
   const href = URL.createObjectURL(blob);
   const a = document.createElement("a");
   const name =
-    (idOrSlug || "configuration").replace(/[^\w.-]+/g, "_").slice(0, 60) || "configuration";
+    (idOrSlug || "configuration").replace(/[^\w.-]+/g, "_").slice(0, 60) ||
+    "configuration";
   a.href = href;
   a.download = `config-${name}.pdf`;
   a.click();
@@ -2484,7 +2809,11 @@ export async function validateProductBuild(
   errors: string[];
   warnings: string[];
   lines: unknown[];
-  parent?: { name?: string; price_display?: number | null; on_request?: boolean };
+  parent?: {
+    name?: string;
+    price_display?: number | null;
+    on_request?: boolean;
+  };
 }> {
   try {
     const res = await request<{
@@ -2494,7 +2823,11 @@ export async function validateProductBuild(
         errors?: string[];
         warnings?: string[];
         lines?: unknown[];
-        parent?: { name?: string; price_display?: number | null; on_request?: boolean };
+        parent?: {
+          name?: string;
+          price_display?: number | null;
+          on_request?: boolean;
+        };
       };
     }>(`/products/${encodeURIComponent(idOrSlug)}/configurator/validate`, {
       method: "POST",
@@ -2519,7 +2852,13 @@ export async function validateProductBuild(
           : [e.message];
       return { ok: false, total: 0, errors, warnings: [], lines: [] };
     }
-    return { ok: false, total: 0, errors: ["Ошибка валидации"], warnings: [], lines: [] };
+    return {
+      ok: false,
+      total: 0,
+      errors: ["Ошибка валидации"],
+      warnings: [],
+      lines: [],
+    };
   }
 }
 
@@ -2533,18 +2872,211 @@ export type CheckoutOrder = {
   bonus_earned_points?: number | string;
   shipping_amount?: number | string;
   customer_email?: string;
+  documents?: Array<{ id: string; type: string; title?: string; download_url?: string }>;
+  requisites_document_id?: string | null;
 };
 
-export async function placeCheckout(payload: CheckoutPayload): Promise<CheckoutOrder> {
-  const idempotencyKey = payload.idempotency_key || await checkoutIdempotencyKey(payload);
-  const fromCartPayload = { ...payload, from_cart: true, idempotency_key: idempotencyKey };
-  delete fromCartPayload.items;
-  const res = await request<ApiItem<CheckoutOrder>>("/checkout", {
-    method: "POST",
-    json: fromCartPayload,
-  });
-  clearCheckoutIdempotencyKey(idempotencyKey);
-  return res.data;
+function summarizeCheckoutLocalCart(lines: CartLine[]): string {
+  if (lines.length === 0) return "Корзина в этой вкладке пуста.";
+
+  return lines
+    .map((line) => {
+      const details = [
+        line.build?.selections?.length
+          ? `сборка ${line.build.selections
+              .map((selection) => `${selection.product_id} × ${selection.qty}`)
+              .join(", ")}`
+          : null,
+        line.warranty?.isPaid ? `гарантия ${line.warranty.name}` : null,
+      ].filter((value): value is string => Boolean(value));
+      return `${line.product.title} × ${line.qty}${details.length ? ` (${details.join("; ")})` : ""}`;
+    })
+    .join(", ");
+}
+
+function summarizeCheckoutServerCart(items: ServerCartItem[]): string {
+  if (items.length === 0) return "Корзина на сервере пуста.";
+  const warranties = new Map<string, string>();
+  for (const item of items) {
+    if (item.price_kind === "warranty" && item.parent_item_id) {
+      warranties.set(item.parent_item_id, item.product?.name ?? "дополнительная гарантия");
+    }
+  }
+
+  return items
+    .filter((item) => item.price_kind !== "warranty" && !item.parent_item_id)
+    .map((item) => {
+      const details = [
+        item.build?.selections?.length
+          ? `сборка ${item.build.selections
+              .map((selection) => `${selection.product_id} × ${selection.qty}`)
+              .join(", ")}`
+          : null,
+        warranties.get(item.id) ? `гарантия ${warranties.get(item.id)}` : null,
+      ].filter((value): value is string => Boolean(value));
+      return `${item.product?.name ?? item.product_id ?? "Товар"} × ${item.qty}${details.length ? ` (${details.join("; ")})` : ""}`;
+    })
+    .join(", ") || "Корзина на сервере пуста.";
+}
+
+export async function placeCheckout(
+  payload: CheckoutPayload,
+  lines: CartLine[],
+  confirmTotal: (total: number) => boolean,
+  expectedCartRevision?: string,
+): Promise<CheckoutOrder> {
+  const pending = await checkoutIdempotencyKey(payload);
+  pending.expectedRevision ||= expectedCartRevision;
+  if (!pending.expectedRevision) {
+    throw new Error(
+      "Не удалось проверить актуальность корзины. Обновите страницу и повторите.",
+    );
+  }
+  rememberCheckout(pending);
+
+  if (!pending.revision) {
+    try {
+      const cart = await syncLocalCartToServer(
+        lines,
+        pending.expectedRevision,
+        payload.promo_code,
+      );
+      if (!cart.revision) {
+        throw new Error(
+          "Не удалось проверить состав корзины. Обновите страницу.",
+        );
+      }
+      pending.revision = cart.revision;
+      rememberCheckout(pending);
+    } catch (error) {
+      if (
+        error instanceof StorefrontApiError &&
+        error.status === 409 &&
+        error.errors?.expected_revision
+      ) {
+        clearCheckoutIdempotencyKey(pending.key);
+        let serverSummary = "Не удалось загрузить сохранённую версию корзины.";
+        try {
+          const latest = await fetchServerCart();
+          serverSummary = summarizeCheckoutServerCart(latest.items);
+        } catch {
+          // Preserve the original conflict and let the buyer refresh manually.
+        }
+        const localSummary = summarizeCheckoutLocalCart(lines);
+        throw new StorefrontApiError(
+          `Корзина изменилась в другой вкладке. В этой вкладке: ${localSummary}. На сервере: ${serverSummary}. Сверьте состав и обновите страницу перед повтором.`,
+          409,
+          { code: error.code, errors: error.errors, details: error.details },
+        );
+      }
+      throw error;
+    }
+  }
+
+  const body = {
+    ...payload,
+    from_cart: true,
+    cart_revision: pending.revision,
+    idempotency_key: pending.key,
+  };
+  delete body.items;
+  if (
+    pending.requestStarted &&
+    Object.prototype.hasOwnProperty.call(pending, "submittedExpectedTotal")
+  ) {
+    body.expected_total = pending.submittedExpectedTotal ?? undefined;
+  }
+  const confirmPreviewTotal = async (forceConfirmation = false) => {
+    const preview = await apiCheckoutPreview(body);
+    const previewTotal = Number(preview.total);
+    const expectedTotal = Number(body.expected_total);
+    if (preview.total == null || !Number.isFinite(previewTotal)) return;
+
+    const totalChanged =
+      body.expected_total != null &&
+      Number.isFinite(expectedTotal) &&
+      Math.round(previewTotal * 100) !== Math.round(expectedTotal * 100);
+    if (forceConfirmation || totalChanged) {
+      if (!confirmTotal(previewTotal)) {
+        throw new Error(
+          "Заказ не отправлен. Подтвердите новую стоимость и повторите.",
+        );
+      }
+      body.expected_total = previewTotal;
+    }
+  };
+  const submit = () => {
+    pending.submittedExpectedTotal = body.expected_total ?? null;
+    pending.requestStarted = true;
+    pending.attachmentId = payload.requisites_attachment_id ?? undefined;
+    rememberCheckout(pending);
+    return request<ApiItem<CheckoutOrder>>("/checkout", {
+      method: "POST",
+      json: body,
+    });
+  };
+
+  try {
+    if (!pending.requestStarted) {
+      await confirmPreviewTotal();
+    }
+
+    const res = await submit().catch(async (error) => {
+      if (
+        !(error instanceof StorefrontApiError) ||
+        !error.errors?.expected_total
+      ) {
+        throw error;
+      }
+      pending.requestStarted = false;
+      rememberCheckout(pending);
+      try {
+        await confirmPreviewTotal(true);
+      } catch {
+        throw error;
+      }
+      return submit();
+    });
+    clearCheckoutIdempotencyKey(pending.key);
+    return res.data;
+  } catch (error) {
+    if (error instanceof StorefrontApiError && error.status === 422 && error.errors?.requisites_attachment_id) {
+      clearCheckoutIdempotencyKey(pending.key);
+      const upload = readPendingCheckoutRequisites();
+      if (upload) writePendingCheckoutRequisites({ ...upload, attachmentId: undefined });
+    }
+    if (
+      error instanceof StorefrontApiError &&
+      error.status === 422 &&
+      error.errors?.cart?.some((message) =>
+        /корзина изменилась|cart changed/i.test(message),
+      )
+    ) {
+      clearCheckoutIdempotencyKey(pending.key);
+      let serverSummary = "Не удалось загрузить сохранённую версию корзины.";
+      try {
+        const latest = await fetchServerCart();
+        serverSummary = summarizeCheckoutServerCart(latest.items);
+      } catch {
+        // Keep the conflict even if the follow-up cart read is rate limited.
+      }
+      const localSummary = summarizeCheckoutLocalCart(lines);
+      throw new StorefrontApiError(
+        `Корзина изменилась в другой вкладке. В этой вкладке: ${localSummary}. На сервере: ${serverSummary}. Сверьте состав и обновите страницу перед повтором.`,
+        409,
+        { errors: { cart_revision: error.errors.cart } },
+      );
+    }
+    if (
+      error instanceof StorefrontApiError &&
+      ((error.status === 422 && error.errors?.cart) ||
+        (error.status === 409 &&
+          (error.errors?.expected_revision || error.errors?.cart_revision)))
+    ) {
+      clearCheckoutIdempotencyKey(pending.key);
+    }
+    throw error;
+  }
 }
 
 /* ── Auth + account orders ────────────────────────────── */
@@ -2567,11 +3099,14 @@ export async function loginCustomer(
   login: string,
   password: string,
 ): Promise<{ token: string; user: ApiAuthUser }> {
-  const res = await request<ApiItem<{ token: string; user: ApiAuthUser }>>("/auth/login", {
-    method: "POST",
-    json: { login, password },
-    auth: false,
-  });
+  const res = await request<ApiItem<{ token: string; user: ApiAuthUser }>>(
+    "/auth/login",
+    {
+      method: "POST",
+      json: { login, password },
+      auth: false,
+    },
+  );
   setAuthToken(res.data.token);
   return res.data;
 }
@@ -2584,15 +3119,24 @@ export async function registerCustomer(body: {
   password_confirmation: string;
   phone?: string;
   type?: "individual" | "legal";
-}): Promise<{ token: string; user: ApiAuthUser; email: string; needs_verification: false }> {
-  const res = await request<ApiItem<{ token: string; user: ApiAuthUser; email: string; needs_verification: false }>>(
-    "/auth/register",
-    {
-      method: "POST",
-      json: body,
-      auth: false,
-    },
-  );
+}): Promise<{
+  token: string;
+  user: ApiAuthUser;
+  email: string;
+  needs_verification: false;
+}> {
+  const res = await request<
+    ApiItem<{
+      token: string;
+      user: ApiAuthUser;
+      email: string;
+      needs_verification: false;
+    }>
+  >("/auth/register", {
+    method: "POST",
+    json: body,
+    auth: false,
+  });
   return res.data;
 }
 
@@ -2675,10 +3219,19 @@ export type AccountOrder = {
 
 function statusTone(code: string | undefined): AccountOrder["tone"] {
   const c = (code || "").toLowerCase();
-  if (["delivered", "completed", "done", "закрыт"].some((x) => c.includes(x))) return "success";
-  if (["new", "processing", "pending", "оплат", "сборк"].some((x) => c.includes(x)))
+  if (["delivered", "completed", "done", "закрыт"].some((x) => c.includes(x)))
+    return "success";
+  if (
+    ["new", "processing", "pending", "оплат", "сборк"].some((x) =>
+      c.includes(x),
+    )
+  )
     return "warning";
-  if (["shipped", "shipping", "transit", "в_пути", "delivery"].some((x) => c.includes(x)))
+  if (
+    ["shipped", "shipping", "transit", "в_пути", "delivery"].some((x) =>
+      c.includes(x),
+    )
+  )
     return "default";
   return "muted";
 }
@@ -2747,6 +3300,7 @@ export type AccountOrderDetail = AccountOrder & {
     from?: string | null;
     to?: string | null;
     toCode?: string | null;
+    customerComment?: string | null;
     at: string;
   }>;
   documents: Array<{
@@ -2761,7 +3315,9 @@ export type AccountOrderDetail = AccountOrder & {
   paymentMethod?: string | null;
 };
 
-export async function fetchAccountOrder(id: string): Promise<AccountOrderDetail> {
+export async function fetchAccountOrder(
+  id: string,
+): Promise<AccountOrderDetail> {
   const res = await request<
     ApiItem<{
       id: string;
@@ -2790,6 +3346,7 @@ export async function fetchAccountOrder(id: string): Promise<AccountOrderDetail>
         from?: string | null;
         to?: string | null;
         to_code?: string | null;
+        customer_comment?: string | null;
         created_at?: string;
       }>;
       documents?: Array<{
@@ -2838,9 +3395,8 @@ export async function fetchAccountOrder(id: string): Promise<AccountOrderDetail>
       from: h.from,
       to: h.to,
       toCode: h.to_code,
-      at: h.created_at
-        ? new Date(h.created_at).toLocaleString("ru-RU")
-        : "—",
+      customerComment: h.customer_comment,
+      at: h.created_at ? new Date(h.created_at).toLocaleString("ru-RU") : "—",
     })),
     documents: (o.documents || []).map((d) => ({
       id: d.id,
@@ -2852,7 +3408,10 @@ export async function fetchAccountOrder(id: string): Promise<AccountOrderDetail>
   };
 }
 
-export async function downloadAccountDocument(url: string, filename: string): Promise<void> {
+export async function downloadAccountDocument(
+  url: string,
+  filename: string,
+): Promise<void> {
   if (!url) return;
   const token = getAuthToken();
   const cartToken = getCartToken();
@@ -2860,9 +3419,12 @@ export async function downloadAccountDocument(url: string, filename: string): Pr
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (cartToken) headers.set("X-Cart-Token", cartToken);
   // Backend serves documents by relative path (/api/v1/...); resolve against API origin.
-  const absolute = /^https?:\/\//i.test(url) ? url : `${API_BASE}${url.startsWith("/") ? url : `/${url}`}`;
+  const absolute = /^https?:\/\//i.test(url)
+    ? url
+    : `${API_BASE}${url.startsWith("/") ? url : `/${url}`}`;
   const res = await fetch(absolute, { headers });
-  if (!res.ok) throw new StorefrontApiError("Не удалось скачать документ", res.status);
+  if (!res.ok)
+    throw new StorefrontApiError("Не удалось скачать документ", res.status);
   const blob = await res.blob();
   const href = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -2939,9 +3501,12 @@ export async function apiBuildToCart(id: string, qty = 1): Promise<unknown> {
 
 /** Enable public share link for an owned account build. */
 export async function apiEnableBuildShare(id: string): Promise<ApiSavedBuild> {
-  const res = await request<ApiItem<ApiSavedBuild>>(`/account/builds/${id}/share`, {
-    method: "POST",
-  });
+  const res = await request<ApiItem<ApiSavedBuild>>(
+    `/account/builds/${id}/share`,
+    {
+      method: "POST",
+    },
+  );
   return res.data;
 }
 
@@ -2949,10 +3514,14 @@ export async function apiEnableBuildShare(id: string): Promise<ApiSavedBuild> {
 
 export type ServerCartItem = {
   id: string;
+  parent_item_id?: string | null;
   product_id?: string | null;
   qty: number;
   price_kind?: string | null;
-  build?: { selections?: Array<{ slot_id: string; product_id: string; qty: number }> } | null;
+  build?: {
+    selections?: Array<{ slot_id: string; product_id: string; qty: number }>;
+  } | null;
+  warranty?: Record<string, unknown> | null;
   available?: boolean;
   on_request?: boolean;
   product?: {
@@ -2969,6 +3538,7 @@ export type ServerCartItem = {
 
 export type ServerCart = {
   id: string;
+  revision: string;
   guest_token?: string | null;
   promo_code?: string | null;
   bonus_to_spend?: number;
@@ -2986,7 +3556,9 @@ export async function apiCartAddItem(body: {
   product_id: string;
   qty?: number;
   price_kind?: string;
-  build?: { selections: Array<{ slot_id: string; product_id: string; qty: number }> };
+  build?: {
+    selections: Array<{ slot_id: string; product_id: string; qty: number }>;
+  };
 }): Promise<ServerCart> {
   const res = await request<ApiItem<ServerCart>>("/cart/items", {
     method: "POST",
@@ -3000,17 +3572,23 @@ export async function apiCartUpdateItem(
   id: string,
   body: { qty?: number },
 ): Promise<ServerCart> {
-  const res = await request<ApiItem<ServerCart>>(`/cart/items/${encodeURIComponent(id)}`, {
-    method: "PUT",
-    json: body,
-  });
+  const res = await request<ApiItem<ServerCart>>(
+    `/cart/items/${encodeURIComponent(id)}`,
+    {
+      method: "PUT",
+      json: body,
+    },
+  );
   return res.data;
 }
 
 export async function apiCartRemoveItem(id: string): Promise<ServerCart> {
-  const res = await request<ApiItem<ServerCart>>(`/cart/items/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  });
+  const res = await request<ApiItem<ServerCart>>(
+    `/cart/items/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+    },
+  );
   return res.data;
 }
 
@@ -3031,7 +3609,11 @@ export async function clearServerCart(): Promise<void> {
 
 export async function apiCartSetWarranty(
   id: string,
-  body: { term_id?: string | null; package_id?: string | null; option_id?: string | null },
+  body: {
+    term_id?: string | null;
+    package_id?: string | null;
+    option_id?: string | null;
+  },
 ): Promise<ServerCart> {
   const res = await request<ApiItem<ServerCart>>(
     `/cart/items/${encodeURIComponent(id)}/warranty`,
@@ -3040,7 +3622,9 @@ export async function apiCartSetWarranty(
   return res.data;
 }
 
-export async function apiCartSetPromo(promoCode: string | null): Promise<ServerCart> {
+export async function apiCartSetPromo(
+  promoCode: string | null,
+): Promise<ServerCart> {
   const res = await request<ApiItem<ServerCart>>("/cart/promo", {
     method: "PUT",
     json: { promo_code: promoCode },
@@ -3051,59 +3635,60 @@ export async function apiCartSetPromo(promoCode: string | null): Promise<ServerC
 /** Replace the server cart with local UX state before cart-based checkout. */
 export async function syncLocalCartToServer(
   lines: CartLine[],
+  expectedRevision: string,
   promoCode?: string | null,
 ): Promise<ServerCart> {
   for (const line of lines) {
-    if (line.warranty?.isPaid && (!line.warranty.termId || !line.warranty.packageId)) {
-      throw new Error(`Не удалось синхронизировать гарантию для товара «${line.product.title}»`);
-    }
-  }
-
-  let serverCart = await fetchServerCart();
-  for (const item of serverCart.items) {
-    serverCart = await apiCartRemoveItem(item.id);
-  }
-
-  for (const line of lines) {
-    const productId = await resolveCartLineProductId(line.product);
-    if (!productId) {
+    if (
+      line.warranty?.isPaid &&
+      (!line.warranty.termId || !line.warranty.packageId)
+    ) {
       throw new Error(
-        `Товар «${line.product.title}» не найден в API (slug: ${line.product.slug}). Сидеры: StorefrontDemoProductsSeeder + ConfigurableProductSeeder`,
+        `Не удалось синхронизировать гарантию для товара «${line.product.title}»`,
       );
-    }
-
-    serverCart = await apiCartAddItem({
-      product_id: productId,
-      qty: line.qty,
-      price_kind: line.priceKind ?? (line.build ? "configurator" : "price"),
-      ...(line.build ? { build: line.build } : {}),
-    });
-
-    const parent = [...serverCart.items]
-      .reverse()
-      .find(
-        (item) =>
-          item.product_id === productId &&
-          item.price_kind !== "warranty" &&
-          JSON.stringify(item.build ?? null) === JSON.stringify(line.build ?? null),
-      );
-    if (!parent) {
-      throw new Error(`Не удалось определить серверную позицию для товара «${line.product.title}»`);
-    }
-
-    if (line.warranty?.isPaid) {
-      serverCart = await apiCartSetWarranty(parent.id, {
-        term_id: line.warranty.termId,
-        package_id: line.warranty.packageId,
-      });
     }
   }
 
-  serverCart = await apiCartSetPromo(promoCode?.trim() || null);
-  return fetchServerCart();
+  const items = await Promise.all(
+    lines.map(async (line) => {
+      const productId = await resolveCartLineProductId(line.product);
+      if (!productId) {
+        throw new Error(
+          `Товар «${line.product.title}» не найден в API (slug: ${line.product.slug}). Сидеры: StorefrontDemoProductsSeeder + ConfigurableProductSeeder`,
+        );
+      }
+      return {
+        product_id: productId,
+        qty: line.qty,
+        price_kind: line.priceKind ?? (line.build ? "configurator" : "price"),
+        ...(line.build ? { build: line.build } : {}),
+        ...(line.warranty?.isPaid
+          ? {
+              warranty: {
+                term_id: line.warranty.termId,
+                package_id: line.warranty.packageId,
+              },
+            }
+          : {}),
+      };
+    }),
+  );
+
+  const response = await request<ApiItem<ServerCart>>("/cart/items", {
+    method: "PUT",
+    json: {
+      items,
+      promo_code: promoCode?.trim() || null,
+      expected_revision: expectedRevision,
+    },
+  });
+  if (response.data?.guest_token) setCartToken(response.data.guest_token);
+  return response.data;
 }
 
-export async function apiCartSetBonus(bonusToSpend: number): Promise<ServerCart> {
+export async function apiCartSetBonus(
+  bonusToSpend: number,
+): Promise<ServerCart> {
   const res = await request<ApiItem<ServerCart>>("/cart/bonus", {
     method: "PUT",
     json: { bonus_to_spend: bonusToSpend },
@@ -3133,13 +3718,122 @@ export async function apiValidatePromoCode(
 }
 
 export async function apiCheckoutPreview(
-  payload: CheckoutPayload,
+  payload: Partial<CheckoutPayload>,
 ): Promise<Record<string, unknown>> {
-  const res = await request<ApiItem<Record<string, unknown>>>("/checkout/preview", {
-    method: "POST",
-    json: payload,
-  });
+  const res = await request<ApiItem<Record<string, unknown>>>(
+    "/checkout/preview",
+    {
+      method: "POST",
+      json: payload,
+    },
+  );
   return res.data ?? {};
+}
+
+const CHECKOUT_REQUISITES_UPLOAD_KEY = "storefront-checkout-requisites-upload-v1";
+
+type PendingCheckoutRequisites = {
+  fileSignature: string;
+  uploadKey: string;
+  expectedRevision: string;
+  attachmentId?: string;
+  expiresAt?: string;
+};
+
+let pendingCheckoutRequisitesMemory: PendingCheckoutRequisites | null = null;
+
+function readPendingCheckoutRequisites(): PendingCheckoutRequisites | null {
+  if (typeof window === "undefined") return pendingCheckoutRequisitesMemory;
+  try {
+    const raw = window.sessionStorage.getItem(CHECKOUT_REQUISITES_UPLOAD_KEY);
+    if (!raw) return pendingCheckoutRequisitesMemory;
+    pendingCheckoutRequisitesMemory = JSON.parse(raw) as PendingCheckoutRequisites;
+    return pendingCheckoutRequisitesMemory;
+  } catch {
+    return pendingCheckoutRequisitesMemory;
+  }
+}
+
+function writePendingCheckoutRequisites(value: PendingCheckoutRequisites): void {
+  pendingCheckoutRequisitesMemory = value;
+  try {
+    if (typeof window !== "undefined") window.sessionStorage.setItem(CHECKOUT_REQUISITES_UPLOAD_KEY, JSON.stringify(value));
+  } catch {
+    // Keep the upload key in memory for the current page if storage is unavailable.
+  }
+}
+
+export function clearPendingCheckoutRequisites(): void {
+  pendingCheckoutRequisitesMemory = null;
+  try {
+    if (typeof window !== "undefined") window.sessionStorage.removeItem(CHECKOUT_REQUISITES_UPLOAD_KEY);
+  } catch {
+    // Nothing else to clear.
+  }
+}
+
+async function checkoutRequisitesFileSignature(file: File): Promise<string> {
+  const bytes = await file.arrayBuffer();
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  let hash = 2166136261;
+  for (const byte of new Uint8Array(bytes)) hash = Math.imul(hash ^ byte, 16777619);
+  return `${(hash >>> 0).toString(16)}-${file.size}`;
+}
+
+function matchesPendingCheckout(upload: PendingCheckoutRequisites): boolean {
+  if (!upload.attachmentId) return false;
+  let attempt = pendingCheckoutIdempotency;
+  if (!attempt && typeof window !== "undefined") {
+    try {
+      attempt = JSON.parse(window.sessionStorage.getItem(CHECKOUT_IDEMPOTENCY_KEY) ?? "null");
+    } catch {
+      return false;
+    }
+  }
+  return Boolean(attempt?.requestStarted && attempt.attachmentId === upload.attachmentId);
+}
+
+export function pendingCheckoutRequisitesAttachment(
+  expectedRevision: string,
+): { attachmentId?: string; requiresReselection: boolean } | null {
+  const pending = readPendingCheckoutRequisites();
+  if (!pending) return null;
+  const valid = matchesPendingCheckout(pending) || (
+    pending.expectedRevision === expectedRevision &&
+    pending.attachmentId && Date.parse(pending.expiresAt ?? "") > Date.now()
+  );
+  return valid
+    ? { attachmentId: pending.attachmentId, requiresReselection: false }
+    : { requiresReselection: true };
+}
+
+export async function uploadCheckoutRequisites(file: File, expectedRevision: string): Promise<string> {
+  const fileSignature = await checkoutRequisitesFileSignature(file);
+  const previous = readPendingCheckoutRequisites();
+  const pending = previous?.fileSignature === fileSignature && (previous.expectedRevision === expectedRevision || matchesPendingCheckout(previous))
+    ? previous
+    : {
+        fileSignature,
+        uploadKey: typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        expectedRevision,
+      };
+  if (pending.attachmentId && (matchesPendingCheckout(pending) || Date.parse(pending.expiresAt ?? "") > Date.now())) return pending.attachmentId;
+  writePendingCheckoutRequisites(pending);
+  const form = new FormData();
+  form.append("file", file);
+  form.append("upload_key", pending.uploadKey);
+  form.append("expected_revision", expectedRevision);
+  const res = await request<ApiItem<{ attachment_id: string; expires_at: string; guest_token?: string | null }>>(
+    "/checkout/attachments", { method: "POST", body: form },
+  );
+  if (!res.data?.attachment_id) throw new Error("Не удалось получить подтверждение загрузки файла.");
+  if (res.data.guest_token) setCartToken(res.data.guest_token);
+  const saved = { ...pending, attachmentId: res.data.attachment_id, expiresAt: res.data.expires_at };
+  writePendingCheckoutRequisites(saved);
+  return saved.attachmentId;
 }
 
 /** Файл реквизитов покупателя для счёта (как в ЛК). */
@@ -3159,7 +3853,9 @@ export async function apiQuoteWarranty(
   body: {
     term_id?: string | null;
     package_id?: string | null;
-    build?: { selections: Array<{ slot_id: string; product_id: string; qty: number }> } | null;
+    build?: {
+      selections: Array<{ slot_id: string; product_id: string; qty: number }>;
+    } | null;
   },
 ): Promise<Record<string, unknown>> {
   const res = await request<ApiItem<Record<string, unknown>>>(
@@ -3174,9 +3870,14 @@ export async function apiFetchBonusBalance(): Promise<{
   lifetime_earned?: number;
   lifetime_spent?: number;
 }> {
-  const res = await request<
-    ApiItem<{ balance?: number; lifetime_earned?: number; lifetime_spent?: number }>
-  >("/account/bonuses");
+  const res =
+    await request<
+      ApiItem<{
+        balance?: number;
+        lifetime_earned?: number;
+        lifetime_spent?: number;
+      }>
+    >("/account/bonuses");
   return {
     balance: Number(res.data?.balance ?? 0),
     lifetime_earned: Number(res.data?.lifetime_earned ?? 0),
@@ -3268,10 +3969,15 @@ export async function apiCreatePublicShareBuild(body: {
 }
 
 /** Public open by share token (no auth). */
-export async function apiFetchSharedBuild(token: string): Promise<ApiSavedBuild> {
-  const res = await request<ApiItem<ApiSavedBuild>>(`/builds/shared/${encodeURIComponent(token)}`, {
-    auth: false,
-  });
+export async function apiFetchSharedBuild(
+  token: string,
+): Promise<ApiSavedBuild> {
+  const res = await request<ApiItem<ApiSavedBuild>>(
+    `/builds/shared/${encodeURIComponent(token)}`,
+    {
+      auth: false,
+    },
+  );
   return res.data;
 }
 
@@ -3309,7 +4015,9 @@ export async function resolveCartLineProductId(product: {
 }
 
 /** POST /newsletter/subscribe — footer «Новости и акции» form (auth optional). */
-export async function apiSubscribeNewsletter(email: string): Promise<{ message: string }> {
+export async function apiSubscribeNewsletter(
+  email: string,
+): Promise<{ message: string }> {
   const res = await request<ApiItem<{ status: string; message?: string }>>(
     "/newsletter/subscribe",
     {
@@ -3408,11 +4116,15 @@ export type ApiAddressBody = {
 };
 
 export async function apiFetchAddresses(): Promise<ApiAddress[]> {
-  const res = await request<ApiItem<ApiAddress[]>>("/account/addresses", { auth: true });
+  const res = await request<ApiItem<ApiAddress[]>>("/account/addresses", {
+    auth: true,
+  });
   return Array.isArray(res.data) ? res.data : [];
 }
 
-export async function apiCreateAddress(body: ApiAddressBody): Promise<ApiAddress> {
+export async function apiCreateAddress(
+  body: ApiAddressBody,
+): Promise<ApiAddress> {
   const res = await request<ApiItem<ApiAddress>>("/account/addresses", {
     method: "POST",
     json: body,
@@ -3421,17 +4133,26 @@ export async function apiCreateAddress(body: ApiAddressBody): Promise<ApiAddress
   return res.data;
 }
 
-export async function apiUpdateAddress(id: string, body: Partial<ApiAddressBody>): Promise<ApiAddress> {
-  const res = await request<ApiItem<ApiAddress>>(`/account/addresses/${encodeURIComponent(id)}`, {
-    method: "PUT",
-    json: body,
-    auth: true,
-  });
+export async function apiUpdateAddress(
+  id: string,
+  body: Partial<ApiAddressBody>,
+): Promise<ApiAddress> {
+  const res = await request<ApiItem<ApiAddress>>(
+    `/account/addresses/${encodeURIComponent(id)}`,
+    {
+      method: "PUT",
+      json: body,
+      auth: true,
+    },
+  );
   return res.data;
 }
 
 export async function apiDeleteAddress(id: string): Promise<void> {
-  await request(`/account/addresses/${encodeURIComponent(id)}`, { method: "DELETE", auth: true });
+  await request(`/account/addresses/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    auth: true,
+  });
 }
 
 /* ── Account book: legal entities (B2B requisites) ────── */
@@ -3469,16 +4190,24 @@ export type ApiLegalEntityBody = {
 };
 
 export async function apiFetchLegalEntities(): Promise<ApiLegalEntity[]> {
-  const res = await request<ApiItem<ApiLegalEntity[]>>("/account/legal-entities", { auth: true });
+  const res = await request<ApiItem<ApiLegalEntity[]>>(
+    "/account/legal-entities",
+    { auth: true },
+  );
   return Array.isArray(res.data) ? res.data : [];
 }
 
-export async function apiCreateLegalEntity(body: ApiLegalEntityBody): Promise<ApiLegalEntity> {
-  const res = await request<ApiItem<ApiLegalEntity>>("/account/legal-entities", {
-    method: "POST",
-    json: body,
-    auth: true,
-  });
+export async function apiCreateLegalEntity(
+  body: ApiLegalEntityBody,
+): Promise<ApiLegalEntity> {
+  const res = await request<ApiItem<ApiLegalEntity>>(
+    "/account/legal-entities",
+    {
+      method: "POST",
+      json: body,
+      auth: true,
+    },
+  );
   return res.data;
 }
 
@@ -3486,14 +4215,20 @@ export async function apiUpdateLegalEntity(
   id: string,
   body: Partial<ApiLegalEntityBody>,
 ): Promise<ApiLegalEntity> {
-  const res = await request<ApiItem<ApiLegalEntity>>(`/account/legal-entities/${encodeURIComponent(id)}`, {
-    method: "PUT",
-    json: body,
-    auth: true,
-  });
+  const res = await request<ApiItem<ApiLegalEntity>>(
+    `/account/legal-entities/${encodeURIComponent(id)}`,
+    {
+      method: "PUT",
+      json: body,
+      auth: true,
+    },
+  );
   return res.data;
 }
 
 export async function apiDeleteLegalEntity(id: string): Promise<void> {
-  await request(`/account/legal-entities/${encodeURIComponent(id)}`, { method: "DELETE", auth: true });
+  await request(`/account/legal-entities/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    auth: true,
+  });
 }

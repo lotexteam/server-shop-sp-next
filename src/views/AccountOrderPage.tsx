@@ -143,6 +143,7 @@ export function AccountOrderPage() {
                       {h.from ? (
                         <p className="text-caption text-muted-foreground">из «{h.from}»</p>
                       ) : null}
+                      {h.customerComment ? <p className="mt-1 whitespace-pre-wrap">{h.customerComment}</p> : null}
                       <p className="text-caption text-muted-foreground">{h.at}</p>
                     </div>
                   </li>

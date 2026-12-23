@@ -207,6 +207,15 @@ function applyChoice(choice: ConsentChoice): void {
 
 /* ── Log ─────────────────────────────────────────────────────────── */
 
+export function orderFormConsent() {
+  return {
+    accepted: true as const,
+    policy_version: state.config?.policy_version || "checkout-default-v1",
+    page_url: window.location.pathname.slice(0, 500),
+    visitor_id: visitorId(),
+  };
+}
+
 export async function logConsent(
   action: string,
   extra?: { policy_version?: string },
