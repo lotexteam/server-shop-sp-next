@@ -12,13 +12,12 @@
  *  - usePageMeta: мягкий override document.title для страниц, чей тайтл
  *    становится известен после клиентского fetch (совместимость со старым
  *    API; серверные метаданные — источник истины);
- *  - ClientHead: отправка hit'ов Яндекс.Метрики при SPA-переходах
- *    (trackHit из lib/analytics/metrica.ts, как было в DocumentHeadInner).
+ *  - ClientHead отправляет просмотр при загрузке и SPA-переходах.
  */
 
 import { useEffect } from "react";
 import { usePathname, useSearchParams } from "next/navigation";
-import { trackGtmPageview, trackHit } from "@/lib/analytics/metrica";
+import { trackPageview } from "@/lib/analytics/metrica";
 import { formatPageTitle, getCachedSite } from "@/lib/api";
 
 export function usePageMeta(title?: string | null, description?: string | null) {
@@ -37,8 +36,7 @@ export function ClientHead() {
   const pathname = usePathname();
   const search = useSearchParams().toString();
   useEffect(() => {
-    trackHit();
-    trackGtmPageview();
+    trackPageview();
   }, [pathname, search]);
   return null;
 }
