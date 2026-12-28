@@ -29,3 +29,4 @@ yarn-error.log*
 # editors
 .idea/
 .vscode/
+/.deploy-state

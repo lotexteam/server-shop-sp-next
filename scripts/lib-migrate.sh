@@ -18,11 +18,9 @@ detect_old_ui() {
     [ -f "$OLD_UI/.env.prod" ] && { printf '%s\n' "$OLD_UI"; return 0; }
     return 1
   fi
-  local _cand
-  for _cand in "$ROOT/../server-shop-sp-ui" "$ROOT/../sp-ui" "$ROOT/../server-shop-sale-ui"; do
-    [ -f "$_cand/.env.prod" ] && { printf '%s\n' "$_cand"; return 0; }
-  done
-  return 1
+  local _cand="$ROOT/../server-shop-sp-ui"
+  [ -f "$_cand/.env.prod" ] || return 1
+  printf '%s\n' "$_cand"
 }
 
 _mig_run() { # dry-run-безопасный exec
@@ -47,7 +45,25 @@ do_migrate() {
   local OLD_PROJECT="${COMPOSE_PROJECT_NAME:-server-shop-sp-ui}"
   local OLD_NETWORK="${SHOP_NETWORK:-server-shop_shop}"
   local OLD_DEPLOY_STRATEGY="${DEPLOY_STRATEGY:-build}"
-
+  local _publish="${PUBLISH_UI:-n}" _binding="${UI_PUBLISH:-${UI_PORT:-}}"
+  if [ "$OLD_UI" = "$ROOT" ]; then echo "Старый и новый каталоги совпадают." >&2; return 1; fi
+  if [ "${DRY_RUN:-0}" = 0 ]; then
+    local owners owner
+    owners="$(docker ps -a --filter "label=com.docker.compose.project=$OLD_PROJECT" --format '{{.Label "com.docker.compose.project.working_dir"}}')"
+    while IFS= read -r owner; do
+      [ -z "$owner" ] || [ "$(cd "$owner" && pwd -P)" = "$(cd "$OLD_UI" && pwd -P)" ] || {
+        echo "Проект $OLD_PROJECT принадлежит другому каталогу." >&2; return 1; }
+    done <<<"$owners"
+  fi
+  if [ "$_publish" = true ]; then _publish=y; fi
+  if [ "$_publish" = y ] && [ -z "$_binding" ]; then
+    echo "Не задан UI_PUBLISH прежней витрины. Для общего Caddy используйте server-shop/scripts/update.sh --migrate-ui." >&2
+    return 1
+  fi
+  if grep -Fq 'Written by server-shop' "$OLD_UI/.env.prod" && [ "${DRY_RUN:-0}" = 0 ]; then
+    echo "Этой витриной управляет server-shop. Запустите ./scripts/update.sh --migrate-ui в каталоге своего магазина, чтобы обновить и Caddy." >&2
+    return 1
+  fi
   if [ -z "$OLD_API" ] || [ -z "$OLD_APP_URL" ]; then
     echo "✗ В $OLD_UI/.env.prod нет VITE_API_BASE_URL / VITE_APP_URL — не из чего строить конфиг." >&2
     return 1
@@ -72,7 +88,6 @@ do_migrate() {
       {
         echo "# Сгенерировано scripts/update.sh --migrate $(date -u +%FT%TZ) из $OLD_UI/.env.prod"
         echo "DEPLOY_STRATEGY=$OLD_DEPLOY_STRATEGY"
-        echo "GH_TOKEN=${GH_TOKEN:-}"
         echo "GH_USERNAME=${GH_USERNAME:-}"
         echo "GH_OWNER=${GH_OWNER:-}"
         echo "GH_REPO=server-shop-sp-next"
@@ -88,10 +103,12 @@ do_migrate() {
         echo "# Migration switch"
         echo "STOREFRONT_ALIAS=$OLD_ALIAS"
         echo "SHOP_NETWORK=$OLD_NETWORK"
-        echo "STOREFRONT_CONTAINER_NAME=server-shop-sp-next-web"
-        echo "COMPOSE_PROJECT_NAME=server-shop-sp-next"
+        echo "STOREFRONT_CONTAINER_NAME=${OLD_PROJECT}-next-web"
+        echo "COMPOSE_PROJECT_NAME=${OLD_PROJECT}-next"
         echo "CONTAINER_PORT=80"
-        echo "UI_PUBLISH=3100"
+        echo "PUBLISH_UI=$_publish"
+        echo "UI_PUBLISH=$_binding"
+        if [ "${OLD_API%/api/v1}" = "${OLD_APP_URL%/}" ]; then echo "NEXT_ASSET_PREFIX=/shop-next"; fi
       } >"$ROOT/.env.prod"
       chmod 600 "$ROOT/.env.prod"
       echo "    OK: $ROOT/.env.prod"
@@ -100,11 +117,32 @@ do_migrate() {
     echo "==> [1/4] .env.prod уже существует — использую его (проверьте STOREFRONT_ALIAS)."
   fi
   # Перезагружаем env новой витрины (в т.ч. если он существовал до запуска)
+  if [ "${DRY_RUN:-0}" = 0 ]; then unset COMPOSE_PROJECT_NAME STOREFRONT_CONTAINER_NAME; fi
   load_prod_env "$ROOT"
   local NEW_ALIAS_PROD="${STOREFRONT_ALIAS:-$OLD_ALIAS}"
   [ -n "$NEW_ALIAS_PROD" ] || { echo "✗ STOREFRONT_ALIAS пуст — Caddy не знает, куда вести." >&2; return 1; }
-  local NEW_ALIAS_CANARY="sp-next-canary"
+  local NEW_ALIAS_CANARY="${COMPOSE_PROJECT_NAME:-$OLD_PROJECT}-canary"
+  if [ "${DRY_RUN:-0}" = 0 ]; then
+    if [ "$_publish" = y ] && { [ "${UI_PUBLISH:-}" != "$_binding" ] || [ ! -f docker-compose.publish.yml ]; }; then
+      echo "Проверьте публикацию порта и docker-compose.publish.yml." >&2
+      return 1
+    fi
+    [ "${COMPOSE_PROJECT_NAME:-$OLD_PROJECT}" != "$OLD_PROJECT" ] && [ "$NEW_ALIAS_PROD" = "$OLD_ALIAS" ] &&
+      [ "${SHOP_NETWORK:-}" = "$OLD_NETWORK" ] && [ "${APP_URL:-}" = "$OLD_APP_URL" ] ||
+      { echo "Конфигурации принадлежат разным сайтам или совпадают имена проектов." >&2; return 1; }
+    GIT_COMMIT="$(git rev-parse HEAD)"
+    export GIT_COMMIT
+  fi
 
+  # Команды возврата используют настройки прежнего проекта, включая порт.
+  _legacy_compose() (
+    cd "$OLD_UI" || return 1
+    unset COMPOSE_PROJECT_NAME STOREFRONT_CONTAINER_NAME STOREFRONT_ALIAS UI_PUBLISH PUBLISH_UI IMAGE_TAG GIT_COMMIT
+    load_prod_env "$OLD_UI"
+    local files=(-f docker-compose.prod.yml)
+    if [ "$_publish" = y ] && [ -f docker-compose.publish.yml ]; then files+=(-f docker-compose.publish.yml); fi
+    docker compose -p "$OLD_PROJECT" "${files[@]}" --env-file .env.prod "$@"
+  )
   local COMPOSE_PROD=(docker compose -f docker-compose.prod.yml --env-file .env.prod)
 
   # ── 3. Canary-деплой (прод-алиас ещё занят старым контейнером) ───────────
@@ -113,8 +151,14 @@ do_migrate() {
 
   if [ "${DRY_RUN:-0}" -eq 0 ]; then
     echo "    Smoke canary…"
+    local _try=0
+    until "${COMPOSE_PROD[@]}" exec -T web wget -qO- http://127.0.0.1:80/api/healthz >/dev/null 2>&1; do
+      _try=$((_try + 1))
+      [ "$_try" -lt 12 ] || { echo "Next не готов. Старая витрина работает." >&2; return 1; }
+      sleep 2
+    done
     if ! "${COMPOSE_PROD[@]}" exec -T web wget -qO- http://127.0.0.1:80/api/healthz >/dev/null \
-       || ! "${COMPOSE_PROD[@]}" exec -T web wget -qO- http://127.0.0.1:80/ | grep -qi "<title"; then
+       || ! "${COMPOSE_PROD[@]}" exec -T web wget -qO- http://127.0.0.1:80/ | grep -i "<title" >/dev/null; then
       echo "✗ Canary не прошёл smoke — сайт НЕ тронут (работает старый контейнер)." >&2
       "${COMPOSE_PROD[@]}" logs web --tail 50 >&2 || true
       return 1
@@ -127,16 +171,21 @@ do_migrate() {
   if [ "${DRY_RUN:-0}" -eq 1 ]; then
     echo "  [dry-run] cd $OLD_UI && docker compose -f docker-compose.prod.yml --env-file .env.prod down"
   else
-    if ! (cd "$OLD_UI" && docker compose -f docker-compose.prod.yml --env-file .env.prod down); then
-      echo "  ! Не удалось остановить старую витрину штатно — пробую по имени проекта…"
-      docker rm -f "${STOREFRONT_CONTAINER_NAME:-$OLD_PROJECT-web}" 2>/dev/null || true
+    if ! _legacy_compose down; then
+      echo "Не удалось штатно остановить прежнюю витрину. Переключение отменено." >&2
+      return 1
     fi
   fi
 
   echo "==> [4/4] Запуск Next-контейнера с прод-алиасом $NEW_ALIAS_PROD…"
-  _mig_run env STOREFRONT_ALIAS="$NEW_ALIAS_PROD" "${COMPOSE_PROD[@]}" up -d --no-build
+  if [ "$_publish" = y ]; then COMPOSE_PROD+=(-f docker-compose.publish.yml); fi
+  if ! _mig_run env STOREFRONT_ALIAS="$NEW_ALIAS_PROD" "${COMPOSE_PROD[@]}" up -d --no-build; then
+    echo "Переключение не удалось. Восстанавливаю прежнюю витрину." >&2
+    _legacy_compose up -d --no-build
+    return 1
+  fi
 
-  # ── 5. Внешний smoke + автовой ────────────────────────────────────────────
+  # ── 5. Внешний smoke + откат ────────────────────────────────────────────
   if [ "${DRY_RUN:-0}" -eq 0 ]; then
     echo "==> Внешний smoke ${APP_URL:-}…"
     local _ext_ok=0 _int_ok=0
@@ -145,7 +194,15 @@ do_migrate() {
     else
       wget -qO- "${APP_URL:-http://localhost}" >/dev/null 2>&1 && _ext_ok=1
     fi
-    "${COMPOSE_PROD[@]}" exec -T web wget -qO- http://127.0.0.1:80/api/healthz >/dev/null 2>&1 && _int_ok=1
+    _try=0
+    while [ "$_try" -lt 12 ]; do
+      if "${COMPOSE_PROD[@]}" exec -T web wget -qO- http://127.0.0.1:80/api/healthz >/dev/null 2>&1; then
+        _int_ok=1
+        break
+      fi
+      _try=$((_try + 1))
+      sleep 2
+    done
 
     if [ "$_int_ok" -eq 1 ] && [ "$_ext_ok" -eq 1 ]; then
       echo "✓ МИГРАЦИЯ ЗАВЕРШЕНА: ${APP_URL:-} обслуживает Next.js (${NEW_ALIAS_PROD})."
@@ -156,8 +213,7 @@ do_migrate() {
     else
       echo "✗ Новый контейнер не прошёл smoke — АВТООТКАТ на старую витрину…" >&2
       "${COMPOSE_PROD[@]}" down || true
-      (cd "$OLD_UI" && docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-build) \
-        || (cd "$OLD_UI" && docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build)
+      _legacy_compose up -d --no-build || return 1
       echo "  Старая витрина поднята обратно. Диагностика: ${COMPOSE_PROD[*]} logs web" >&2
       return 1
     fi
@@ -169,25 +225,8 @@ do_migrate() {
       "$(date +%s)" "ok" >"$ROOT/.deploy-state"
     chmod 600 "$ROOT/.deploy-state" 2>/dev/null || true
   else
-    echo "==> [dry-run] Здесь был бы внешний smoke ${APP_URL:-} + автовой при провале."
+    echo "  [dry-run] Проверка внутреннего и внешнего адреса."
   fi
 
-  # ── 6. Очистка старых контейнеров/образов ────────────────────────────────
-  echo "==> Очистка старой витрины (контейнеры уже сняты на шаге 3)…"
-  if [ "${KEEP_IMAGES:-0}" -eq 1 ]; then
-    echo "  --keep-images: образы старой витрины оставлены (для отката)."
-  else
-    echo "  ./scripts/cleanup-old-ui.sh --old-ui '$OLD_UI' --images"
-    _mig_run "$ROOT/scripts/cleanup-old-ui.sh" --old-ui "$OLD_UI" --images
-  fi
-
-  echo
-  echo "Готово. Дальнейшие обновления — обычным способом (CI/теги или вручную):"
-  echo "  ./scripts/update.sh                # сам обновит Next-витрину"
-  echo "  ./scripts/update.sh --ref-type tag --ref v1.2.3"
-  echo "Откат (если понадобится):"
-  echo "  cd $OLD_UI && docker compose -f docker-compose.prod.yml --env-file .env.prod up -d"
-  echo "  cd $ROOT   && docker compose -f docker-compose.prod.yml --env-file .env.prod down"
-  echo "После 7 дней стабильной работы — архивируйте репозиторий старой витрины (Ф8 плана)."
-  return 0
+  echo "Образы сохраняются для отката. Дальнейшие обновления — ./scripts/update.sh"
 }

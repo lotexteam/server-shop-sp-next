@@ -58,35 +58,15 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
 Для прямого доступа без Caddy: `docker compose -f docker-compose.prod.yml -f
 docker-compose.publish.yml --env-file .env.prod up -d` (порт `UI_PUBLISH`).
 
-## Миграция в один клик (замена старой Vite-витрины)
+## Настройки карты и обновление
 
-Миграция — **флаг `--migrate` в `update.sh`** (единая точка деплоя):
+Карта на `/contacts` берётся из раздела «Настройки → Контакты» в admin-ui. Выберите iframe или MapLibre. При пустом поле карты или отсутствии координат выбранной MapLibre блок скрыт.
 
-```bash
-./scripts/update.sh --migrate              # найдёт ../server-shop-sp-ui сам
-./scripts/update.sh --migrate --dry-run    # показать план без действий
-```
+Для установки вместе с API и общим Caddy используйте `./scripts/deploy.sh --mode enterprise` в каталоге `server-shop`. Управляемый магазин обновляется командой `./scripts/update.sh` в том же каталоге. При переходе с Vite используйте там же `./scripts/update.sh --migrate-ui --dry-run`, затем `./scripts/update.sh --migrate-ui`.
 
-**Автоопределение:** если запустить просто `./scripts/update.sh` при
-отсутствующем `.env.prod`, но рядом найдена старая витрина — скрипт сам
-перейдёт в режим миграции. **После миграции** все последующие вызовы
-`./scripts/update.sh` (включая Deploy workflow по тегам) автоматически
-обновляют уже Next-витрину — ничего переключать не нужно.
+Для отдельной Next-витрины с готовым `.env.prod` запустите в её каталоге `./scripts/update.sh --dry-run`, затем `./scripts/update.sh`. При необходимости задайте доступ Git или передайте `GH_TOKEN` через окружение. Скрипт использует сохранённые `PUBLISH_UI` и `UI_PUBLISH`, проверяет версию кода и образ, пропускает повторную локальную сборку при неизменной конфигурации. Для принудительной сборки есть `--force`. Настройки Caddy остаются у основного проекта.
 
-Скрипт сам: конвертирует `.env.prod` старой витрины (VITE_* → NEXT_*) →
-деплоит Next-контейнер под canary-алиасом (сайт продолжает работать) →
-останавливает старый контейнер → пересоздаёт Next с прод-алиасом (Caddy
-upstream переключается) → внешний smoke → **автовой старой витрины при
-провале**. Опции: `--old-ui <path>`, `--keep-images`.
-(`scripts/migrate-to-next.sh` — compat-обёртка, пробрасывает в `update.sh --migrate`.)
-
-Очистка старой витрины (контейнеры/образы/кеш) отдельно:
-
-```bash
-./scripts/cleanup-old-ui.sh --images          # контейнеры + образ + dangling
-./scripts/cleanup-old-ui.sh --images --all-tags
-./scripts/cleanup-old-ui.sh --dry-run
-```
+Для самостоятельного переноса Vite укажите `./scripts/update.sh --migrate --old-ui /путь/к/витрине --dry-run`. Проверьте сеть, алиас и адреса, затем повторите без `--dry-run`. Старые образы сохраняются для отката. Обычное обновление не запускает миграцию при отсутствии файла настроек.
 
 ## CI/CD (GitHub)
 

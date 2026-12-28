@@ -3,7 +3,7 @@
 _dotenv_load_safe() {
   _f="$1"
   [ -f "$_f" ] || return 1
-  chmod 600 "$_f" 2>/dev/null || true
+  [ "${DRY_RUN:-0}" = 1 ] || chmod 600 "$_f" 2>/dev/null || true
   while IFS= read -r _line || [ -n "$_line" ]; do
     _t="$(printf '%s' "$_line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     case "$_t" in ''|'#'*) continue ;; esac
@@ -17,7 +17,7 @@ _dotenv_load_safe() {
       *) _val="$(printf '%s' "$_raw" | sed -e 's/[[:space:]][[:space:]]*#[^$]*$//' -e 's/[[:space:]]*$//')" ;;
     esac
     printf -v "$_k" '%s' "$_val"
-    export "$_k"
+    export "${_k?}"
   done <"$_f"
 }
 load_prod_env() {
@@ -41,49 +41,63 @@ github_docker_login() {
   echo "$GH_TOKEN" | docker login ghcr.io -u "$user" --password-stdin >/dev/null
 }
 
-# Fast-forward. Stash tracked local edits (do not reapply — update = GitHub).
-# Ignored files (.env, .env.prod) stay on disk.
-github_git_fetch_and_pull() {
+github_basic_header() {
+  # Git HTTPS wants Basic x-access-token:TOKEN, not Bearer.
+  printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n'
+}
+
+# Имя пользователя для docker login ghcr.io: env → GitHub CLI (api user).
+# Токен действует только на GitHub HTTPS, не попадает в URL origin.
+github_git() {
+  if [ -n "${GH_TOKEN:-}" ]; then
+    GIT_TERMINAL_PROMPT=0 git -c "http.https://github.com/.extraHeader=Authorization: Basic $(github_basic_header)" "$@"
+  else
+    GIT_TERMINAL_PROMPT=0 git "$@"
+  fi
+}
+
+github_git_clean() {
   local dir="${1:-.}"
-  local branch
-  branch="$(git -C "$dir" rev-parse --abbrev-ref HEAD)"
-  if [ "$branch" = HEAD ]; then
-    echo "  Detached HEAD в $dir — не могу pull." >&2
+  # Старый updater делал chmod +x scripts/*.sh, не блокируем из-за одних прав.
+  if ! git -C "$dir" -c core.filemode=false diff --quiet ||
+      ! git -C "$dir" diff --cached --quiet; then
+    echo "В $dir есть несохранённые изменения. Сохраните их перед обновлением." >&2
+    git -C "$dir" -c core.filemode=false status --short --untracked-files=no >&2
     return 1
   fi
-  require_gh_token || return 1
-  local auth_args=(-c "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')")
-  git -C "$dir" "${auth_args[@]}" fetch origin "$branch"
-  if ! git -C "$dir" diff --quiet || ! git -C "$dir" diff --cached --quiet; then
-    echo "  Локальные правки tracked-файлов мешают pull:"
-    git -C "$dir" status --short --untracked-files=no
-    git -C "$dir" stash push -m "update.sh $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "  Убрано в stash. Код берём с GitHub. .env / .env.prod не трогаем."
+}
+
+github_git_fetch_and_pull() {
+  local dir="${1:-.}" branch="${2:-}" current
+  github_git_clean "$dir" || return 1
+  current="$(git -C "$dir" rev-parse --abbrev-ref HEAD)" || return 1
+  [ -n "$branch" ] || branch="$current"
+  if [ "$branch" = HEAD ]; then
+    echo "В $dir выбран тег. Укажите --ref-type branch --ref main или конкретный тег." >&2
+    return 1
   fi
-  if ! git -C "$dir" "${auth_args[@]}" merge --ff-only "origin/${branch}"; then
-    # Ветка разошлась: на сервере есть локальные коммиты, которых нет в GitHub.
-    # Политика «код берём с GitHub» — сохраняем локальный HEAD в backup-ref
-    # (чтобы не потерять серверные правки) и жёстко встаём на origin. Секреты
-    # (.env / .env.prod) игнорируются, reset --hard их не трогает.
-    _bk="backup/update-$(date -u +%Y%m%dT%H%M%SZ)"
-    echo "  Ветка $branch разошлась с origin/$branch — сохраняю локальный HEAD в $_bk и синхронизирую с origin." >&2
-    git -C "$dir" branch -f "$_bk" HEAD
-    git -C "$dir" reset --hard "origin/${branch}"
-    echo "  Восстановить серверные правки: git -C $dir diff $_bk..$branch" >&2
+  github_git -C "$dir" fetch --quiet --no-tags origin "refs/heads/$branch" || return 1
+  if [ "$current" != "$branch" ]; then
+    if git -C "$dir" show-ref --verify --quiet "refs/heads/$branch"; then
+      git -C "$dir" checkout --quiet "$branch" || return 1
+    else
+      git -C "$dir" checkout --quiet -b "$branch" FETCH_HEAD || return 1
+    fi
   fi
+  if ! git -C "$dir" merge-base --is-ancestor HEAD FETCH_HEAD; then
+    echo "Ветка $branch в $dir содержит локальные коммиты. Автоматический сброс отменён." >&2
+    return 1
+  fi
+  git -C "$dir" merge --quiet --ff-only FETCH_HEAD || return 1
 }
 
 github_git_pull() {
-  github_git_fetch_and_pull "."
+  github_git_fetch_and_pull "." "${1:-}"
 }
 
-# Тег-деплой: checkout точного тега (update.sh --ref-type tag).
-# HEAD остаётся detached — ветку восстанавливает update.sh при следующем branch-деплое.
 github_checkout_tag() {
-  local tag="${1:-}"
-  [ -n "$tag" ] || { echo "  Не указан тег" >&2; return 1; }
-  require_gh_token || return 1
-  local auth_args=(-c "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')")
-  git "${auth_args[@]}" fetch --no-tags origin "refs/tags/${tag}:refs/tags/${tag}"
-  git checkout -f "${tag}"
+  local tag="$1"
+  github_git_clean . || return 1
+  github_git fetch --quiet --no-tags origin "refs/tags/$tag:refs/tags/$tag" || return 1
+  git checkout --quiet --detach "refs/tags/$tag"
 }
