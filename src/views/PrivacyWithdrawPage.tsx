@@ -74,11 +74,11 @@ export function PrivacyWithdrawPage() {
         className="mb-4"
       />
       <div className="mx-auto max-w-2xl">
-        <div className="flex items-center gap-3">
-          <span className="flex size-12 items-center justify-center rounded-xl bg-secondary text-primary">
-            <ShieldCheck className="size-6" />
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+          <span className="flex size-12 shrink-0 items-center justify-center rounded-lg bg-brand-gradient-soft text-primary">
+            <ShieldCheck className="size-6" aria-hidden />
           </span>
-          <h1 className="text-h2">Запрос на отзыв согласия и удаление персональных данных</h1>
+          <h1 className="text-h3 sm:text-h2">Запрос на отзыв согласия и удаление персональных данных</h1>
         </div>
         <p className="mt-3 text-body-sm leading-relaxed text-muted-foreground">
           В соответствии с Федеральным законом № 152-ФЗ «О персональных данных»
@@ -104,7 +104,7 @@ export function PrivacyWithdrawPage() {
           <form className="surface-card mt-8 space-y-4 p-6" onSubmit={(e) => void submitCode(e)}>
             <div className="rounded-lg border border-border bg-secondary/40 p-3 text-body-sm leading-relaxed text-muted-foreground">
               Код подтверждения отправлен на{" "}
-              <span className="font-medium text-foreground">{email}</span>.
+              <span className="break-all font-medium text-foreground">{email}</span>.
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="wd-code">Код из письма</Label>
@@ -125,7 +125,7 @@ export function PrivacyWithdrawPage() {
                 {error}
               </p>
             )}
-            <Button type="submit" variant="gradient" size="lg" className="w-full" disabled={busy}>
+            <Button type="submit" variant="gradient" size="lg" className="h-auto min-h-12 w-full whitespace-normal py-2" disabled={busy}>
               {busy ? <Loader2 className="size-4 animate-spin" /> : null}
               {busy ? "Подтверждаем…" : "Подтвердить удаление данных"}
             </Button>

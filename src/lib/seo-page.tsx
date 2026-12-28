@@ -244,8 +244,7 @@ export async function pageSeo(
   // относительные URL лучше выдуманного домена в разметке.
   const origin = siteOrigin() || canonicalOrigin(doc?.canonical);
   const brand = site?.brand || doc?.brand || "";
-  // Логотип сайта: CMS → ассет самой витрины (/logo.webp).
-  const logo = absoluteUrl(site?.logoUrl || "/logo.webp", origin);
+  const logo = absoluteUrl(site?.logoUrl || DEFAULT_OG_IMAGE, origin);
 
   if (doc && !notFound) {
     const pageUrl = doc.canonical || absoluteUrl(pathnameForFallback || path, origin);

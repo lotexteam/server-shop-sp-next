@@ -341,14 +341,14 @@ export function Header() {
           </DrawerContent>
         </Drawer>
 
-        <Link href="/" className="flex min-h-11 shrink-0 items-center gap-2" aria-label={brand || "STORE-SERVER"}>
+        <Link href="/" className="flex min-h-11 shrink-0 items-center gap-2" aria-label={brand || "SERVER-PRICE"}>
           {/* Логотип — первая картинка документа, кандидат в LCP: явные
               размеры (images-dimensions) и fetchPriority=high
               (perf-lcp-hints). loading не задаём — по умолчанию eager,
               lazy выше фолда аудит считает критичной ошибкой. */}
           <img
             src={logoSrc}
-            alt={brand || "logo"}
+            alt={brand || "SERVER-PRICE"}
             width={143}
             height={44}
             fetchPriority="high"

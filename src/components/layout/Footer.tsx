@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Server, Phone, Mail, MapPin, Clock, Send, CheckCircle2 } from "lucide-react";
+import { Phone, Mail, MapPin, Clock, Send, CheckCircle2 } from "lucide-react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { useMenu } from "@/hooks/useMenu";
@@ -190,21 +190,15 @@ export function Footer({
           <Link
             href="/"
             className="flex min-h-11 items-center gap-2"
-            aria-label={brand || "STORE-SERVER"}
+            aria-label={brand || "SERVER-PRICE"}
           >
-            {site?.logoUrl ? (
-              <img
-                src={logoSrc}
-                alt={brand || "logo"}
-                loading="lazy"
-                fetchPriority="low"
-                className="h-9 max-w-[9rem] object-contain"
-              />
-            ) : (
-              <span className="flex size-9 items-center justify-center rounded-lg bg-brand-gradient text-white">
-                <Server className="size-5" aria-hidden />
-              </span>
-            )}
+            <img
+              src={logoSrc}
+              alt={brand || "SERVER-PRICE"}
+              loading="lazy"
+              fetchPriority="low"
+              className="h-9 max-w-[9rem] object-contain"
+            />
             {brand && <span className="text-h5 font-bold">{brand}</span>}
             <span className="sr-only">— на главную</span>
           </Link>

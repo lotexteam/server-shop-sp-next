@@ -15,7 +15,7 @@
 
 import { Suspense, useEffect } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { useSelectedLayoutSegment } from "next/navigation";
 import { Cog } from "lucide-react";
 import { TopBar } from "./TopBar";
 import { Header } from "./Header";
@@ -61,11 +61,11 @@ export function SiteChrome({
   /** Серверный снимок колонок подвала (CMS): без него в SSR был fallback. */
   footerColumns?: ChromeMenuColumn[] | null;
 }) {
-  const pathname = usePathname();
-  // Плавающая кнопка «Конфигуратор» на мобильных (как в SPA):
-  // не нужна на самом конфигураторе и на страницах товара — там своя панель сборки.
+  // На служебных страницах и в формах плавающая кнопка перекрывает действия.
+  // Сегмент, в отличие от видимого URL, учитывает rewrite на страницу ошибки.
+  const segment = useSelectedLayoutSegment();
   const showConfiguratorFab =
-    !pathname.startsWith("/configurator") && !pathname.startsWith("/product");
+    segment === null || segment === "catalog" || segment === "blog" || segment === "contacts";
 
   // Сначала получает настройки согласия, затем разрешает запуск аналитики
   // по сохранённому выбору или после решения посетителя.

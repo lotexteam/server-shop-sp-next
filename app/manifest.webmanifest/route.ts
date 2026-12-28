@@ -20,8 +20,8 @@ export async function GET() {
     start_url: "/",
     scope: "/",
     display: "standalone",
-    background_color: "#ffffff",
-    theme_color: "#3DCC93",
+    background_color: "#F8F9FC",
+    theme_color: "#4A22CE",
     categories: ["shopping", "business"],
     icons: [
       { src: "/favicon.svg", sizes: "any", type: "image/svg+xml", purpose: "any" },

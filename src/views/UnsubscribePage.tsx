@@ -47,9 +47,9 @@ export function UnsubscribePage() {
 
   return (
     <Section>
-      <div className="mx-auto flex max-w-lg flex-col items-center gap-4 rounded-xl border border-border bg-card p-10 text-center">
-        <span className="flex size-12 items-center justify-center rounded-full bg-muted text-muted-foreground">
-          <MailX className="size-6" />
+      <div className="surface-card mx-auto flex max-w-lg flex-col items-center gap-4 p-6 text-center sm:p-10">
+        <span className="flex size-12 items-center justify-center rounded-full bg-brand-gradient-soft text-primary">
+          <MailX className="size-6" aria-hidden />
         </span>
         <h1 className="text-h4 font-bold">Отписка от рассылки</h1>
         {state === "loading" && (
@@ -72,7 +72,7 @@ export function UnsubscribePage() {
             </p>
           </>
         )}
-        <Button variant="outline" asChild className="mt-2">
+        <Button variant="gradient" asChild className="mt-2">
           <Link href="/">
             <Home className="size-4" /> На главную
           </Link>
