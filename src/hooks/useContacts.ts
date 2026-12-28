@@ -8,7 +8,7 @@ let inflight: Promise<ShopContacts> | null = null;
 
 export async function loadContacts(force = false): Promise<ShopContacts> {
   if (!force && cache) return cache;
-  if (!force && inflight) return inflight;
+  if (inflight) return inflight;
   inflight = fetchContacts()
     .then((c) => {
       cache = c;
@@ -20,13 +20,13 @@ export async function loadContacts(force = false): Promise<ShopContacts> {
   return inflight;
 }
 
-export function useContacts() {
-  const [contacts, setContacts] = useState<ShopContacts | null>(cache);
-  const [loading, setLoading] = useState(!cache);
+export function useContacts({ refresh = false } = {}) {
+  const [contacts, setContacts] = useState<ShopContacts | null>(refresh ? null : cache);
+  const [loading, setLoading] = useState(refresh || !cache);
 
   useEffect(() => {
     let cancelled = false;
-    void loadContacts().then((c) => {
+    void loadContacts(refresh).then((c) => {
       if (!cancelled) {
         setContacts(c);
         setLoading(false);
@@ -35,7 +35,7 @@ export function useContacts() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refresh]);
 
   return { contacts, loading };
 }

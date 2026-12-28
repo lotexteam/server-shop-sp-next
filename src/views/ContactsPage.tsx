@@ -1,7 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import dynamic from "next/dynamic";
+import { useMemo, useState, type FormEvent } from "react";
 import {
   Phone,
   Mail,
@@ -25,28 +24,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/toast";
 import { ConsentCheckbox } from "@/components/consent/ConsentCheckbox";
 import { logConsent } from "@/lib/consent/consent";
+import { ContactMap, contactMapSettings } from "@/components/common/ContactMap";
 import { useContacts } from "@/hooks/useContacts";
-import { setHtmlWithScripts } from "@/lib/injectHtml";
 import { cn } from "@/lib/utils";
 import {
   submitContactRequest,
   StorefrontApiError,
   type ShopOrganization,
 } from "@/lib/api";
-
-// MapLibre GL тянет браузер-only CSS/JS — подключаем без SSR.
-const ContactsMapLibre = dynamic(
-  () =>
-    import("@/components/common/ContactsMapLibre").then(
-      (m) => m.ContactsMapLibre,
-    ),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="h-72 w-full min-h-[18rem] animate-pulse rounded-lg bg-muted lg:h-full" />
-    ),
-  },
-);
 
 function orgRows(org: ShopOrganization): Array<[string, string]> {
   const rows: Array<[string, string]> = [];
@@ -68,7 +53,7 @@ function orgRows(org: ShopOrganization): Array<[string, string]> {
 
 export function ContactsPage() {
   const { push } = useToast();
-  const { contacts, loading } = useContacts();
+  const { contacts, loading } = useContacts({ refresh: true });
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
@@ -131,15 +116,7 @@ export function ContactsPage() {
   );
 
   const faq = contacts?.faq ?? [];
-  const mapEmbed = contacts?.mapEmbed?.trim() || "";
-  const ml = contacts?.maplibre;
-  // Провайдер выбирается в админке (Настройки → Контакты → Карта).
-  // maplibre без координат не рендерим — остаётся iframe-фолбэк.
-  const useMaplibre =
-    contacts?.mapProvider === "maplibre" &&
-    typeof ml?.lat === "number" &&
-    typeof ml?.lng === "number";
-  const hasMap = useMaplibre || mapEmbed !== "";
+  const map = useMemo(() => contactMapSettings(contacts), [contacts]);
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -249,21 +226,12 @@ export function ContactsPage() {
         </p>
       )}
 
-      <div className={cn("mt-8 grid gap-6", hasMap ? "lg:grid-cols-2" : "")}>
-        {useMaplibre ? (
-          <div className="overflow-hidden rounded-lg border border-border bg-card shadow-card">
-            <ContactsMapLibre
-              lat={ml!.lat!}
-              lng={ml!.lng!}
-              zoom={ml!.zoom ?? 15}
-              title={ml!.title}
-              style={ml!.style}
-              styleUrl={ml!.styleUrl}
-            />
+      <div className={cn("mt-8 grid gap-6", map ? "lg:grid-cols-2" : "")}>
+        {map && (
+          <div className="h-72 overflow-hidden rounded-lg border border-border bg-card shadow-card lg:h-full">
+            <ContactMap settings={map} />
           </div>
-        ) : mapEmbed ? (
-          <ContactsMapEmbed html={mapEmbed} />
-        ) : null}
+        )}
 
         <form className="surface-card p-6" onSubmit={(e) => void onSubmit(e)}>
           <h2 className="text-h4">Обратная связь</h2>
@@ -388,21 +356,6 @@ export function ContactsPage() {
           )}
         </div>
       </div>
-    </div>
-  );
-}
-
-function ContactsMapEmbed({ html }: { html: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (ref.current) setHtmlWithScripts(ref.current, html);
-  }, [html]);
-  return (
-    <div className="overflow-hidden rounded-lg border border-border bg-card shadow-card">
-      <div
-        ref={ref}
-        className="h-72 w-full min-h-[18rem] lg:h-full [&>iframe]:block [&>iframe]:h-72 [&>iframe]:w-full lg:[&>iframe]:h-full"
-      />
     </div>
   );
 }
