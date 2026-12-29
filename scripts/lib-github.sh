@@ -56,13 +56,18 @@ github_git() {
   fi
 }
 
+# На старых установках chmod +x scripts/*.sh менял только бит исполнения.
+# Одна настройка для проверки, checkout и merge, без записи в .git/config.
+github_worktree_git() {
+  git -c core.filemode=false "$@"
+}
+
 github_git_clean() {
   local dir="${1:-.}"
-  # Старый updater делал chmod +x scripts/*.sh, не блокируем из-за одних прав.
-  if ! git -C "$dir" -c core.filemode=false diff --quiet ||
+  if ! github_worktree_git -C "$dir" diff --quiet ||
       ! git -C "$dir" diff --cached --quiet; then
     echo "В $dir есть несохранённые изменения. Сохраните их перед обновлением." >&2
-    git -C "$dir" -c core.filemode=false status --short --untracked-files=no >&2
+    github_worktree_git -C "$dir" status --short --untracked-files=no >&2
     return 1
   fi
 }
@@ -79,16 +84,16 @@ github_git_fetch_and_pull() {
   github_git -C "$dir" fetch --quiet --no-tags origin "refs/heads/$branch" || return 1
   if [ "$current" != "$branch" ]; then
     if git -C "$dir" show-ref --verify --quiet "refs/heads/$branch"; then
-      git -C "$dir" checkout --quiet "$branch" || return 1
+      github_worktree_git -C "$dir" checkout --quiet "$branch" || return 1
     else
-      git -C "$dir" checkout --quiet -b "$branch" FETCH_HEAD || return 1
+      github_worktree_git -C "$dir" checkout --quiet -b "$branch" FETCH_HEAD || return 1
     fi
   fi
   if ! git -C "$dir" merge-base --is-ancestor HEAD FETCH_HEAD; then
     echo "Ветка $branch в $dir содержит локальные коммиты. Автоматический сброс отменён." >&2
     return 1
   fi
-  git -C "$dir" merge --quiet --ff-only FETCH_HEAD || return 1
+  github_worktree_git -C "$dir" merge --quiet --ff-only FETCH_HEAD || return 1
 }
 
 github_git_pull() {
@@ -99,5 +104,5 @@ github_checkout_tag() {
   local tag="$1"
   github_git_clean . || return 1
   github_git fetch --quiet --no-tags origin "refs/tags/$tag:refs/tags/$tag" || return 1
-  git checkout --quiet --detach "refs/tags/$tag"
+  github_worktree_git checkout --quiet --detach "refs/tags/$tag"
 }

@@ -141,7 +141,7 @@ echo "2/3 · $IMAGE ($DEPLOY_STRATEGY)"
 DEPLOYED=""
 deploy_build() {
   if [ "$FORCE" != 1 ] && [ "$NEW_SHA" = "$PREV_SHA" ] && [ -n "$image_id" ] &&
-      [ "$previous" = "$signature $image_id" ] && git diff --quiet HEAD; then
+      [ "$previous" = "$signature $image_id" ] && github_worktree_git diff --quiet HEAD; then
     IMAGE_TAG="$IMAGE_TAG_ARG" "${COMPOSE[@]}" up -d --no-build --pull never || return 1
     DEPLOYED="актуальный образ"
   else
@@ -207,7 +207,7 @@ if smoke; then
     echo "  ! $warn_msg" >&2
   fi
   image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
-  if [ "$DEPLOYED" = pull ] || ! git diff --quiet HEAD; then signature=; fi
+  if [ "$DEPLOYED" = pull ] || ! github_worktree_git diff --quiet HEAD; then signature=; fi
   umask 077
   printf '%s\n%s\n%s\n%s %s\n%s %s\n' "$IMAGE_TAG_ARG" "$BRANCH" "$NEW_SHA" "$(date +%s)" ok "$signature" "$image_id" >"$STATE"
   chmod 600 "$STATE"
@@ -221,7 +221,7 @@ if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" != "$IMAGE_TAG_ARG" ]; then
      || docker image inspect "$IMG_BASE:$PREV_TAG" >/dev/null 2>&1; then
     if IMAGE_TAG="$PREV_TAG" "${COMPOSE[@]}" up -d --no-build --pull never && smoke; then
       if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != unknown ]; then
-        git checkout "$PREV_SHA" 2>/dev/null || git checkout "$BRANCH" 2>/dev/null || true
+        github_worktree_git checkout "$PREV_SHA" 2>/dev/null || github_worktree_git checkout "$BRANCH" 2>/dev/null || true
       fi
       printf '%s\n%s\n%s\n%s %s\n' "$PREV_TAG" "$BRANCH" "$(git rev-parse HEAD 2>/dev/null || echo unknown)" "$(date +%s)" "rolled-back" >"$STATE"
       chmod 600 "$STATE"
