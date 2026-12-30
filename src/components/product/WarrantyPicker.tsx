@@ -1,12 +1,31 @@
 "use client";
 
-import { ShieldCheck } from "lucide-react";
-import { cn } from "@/lib/utils";
-import { formatPrice } from "@/lib/utils";
+import { Info, ShieldCheck } from "lucide-react";
+import { cn, formatPrice } from "@/lib/utils";
 import type { WarrantyOption } from "@/lib/api";
+
+export function WarrantyNotes({
+  notes,
+  className,
+}: {
+  notes?: (string | null | undefined)[];
+  className?: string;
+}) {
+  if (!notes?.length) return null;
+  const unique = [...new Set(notes.map((note) => note?.trim()).filter(Boolean))];
+  if (!unique.length) return null;
+
+  return (
+    <span className={cn("mt-1.5 flex items-start gap-1.5 text-caption text-muted-foreground", className)}>
+      <Info aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-primary" />
+      <span className="min-w-0 whitespace-pre-line break-words">{unique.join("\n")}</span>
+    </span>
+  );
+}
 
 type Props = {
   options: WarrantyOption[];
+  exclusionNotes?: string[];
   loading?: boolean;
   selectedTermId: string | null;
   onSelect: (opt: WarrantyOption | null) => void;
@@ -15,6 +34,7 @@ type Props = {
 
 export function WarrantyPicker({
   options,
+  exclusionNotes = [],
   loading,
   selectedTermId,
   onSelect,
@@ -24,10 +44,11 @@ export function WarrantyPicker({
 
   const paid = options.filter((o) => o.isPaid);
   const base = options.filter((o) => !o.isPaid);
-  const selected = options.find((o) => o.termId === selectedTermId) || null;
-  const notes = selected?.notes?.length
-    ? selected.notes
-    : selected?.excludes?.map((e) => e.note).filter(Boolean) || [];
+  const selected = options.find((o) => o.termId === selectedTermId) ?? base[0] ?? paid[0];
+  // Exclusions belong to the package, even when only paid quotes carry notes.
+  const quoteNotes = options
+    .filter((o) => o.packageId === selected?.packageId)
+    .flatMap((o) => (o.notes.length ? o.notes : o.excludes.map((e) => e.note)));
 
   return (
     <div className={cn("rounded-lg border border-border bg-card p-4", className)}>
@@ -117,9 +138,9 @@ export function WarrantyPicker({
           })}
         </ul>
       )}
-      {notes.length > 0 && (
-        <p className="mt-2 text-caption text-muted-foreground">{notes.join(" ")}</p>
-      )}
+      <div aria-live="polite">
+        <WarrantyNotes notes={[...exclusionNotes, ...quoteNotes]} />
+      </div>
     </div>
   );
 }

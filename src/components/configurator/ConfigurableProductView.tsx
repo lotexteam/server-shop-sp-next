@@ -46,7 +46,7 @@ import { ConfigPrintSheet, type PrintRow } from "@/components/configurator/Confi
 import { useShop } from "@/store/shop";
 import { useAuth } from "@/store/auth";
 import { useToast } from "@/components/ui/toast";
-import { WarrantyPicker, toCartWarranty } from "@/components/product/WarrantyPicker";
+import { WarrantyNotes, WarrantyPicker, toCartWarranty } from "@/components/product/WarrantyPicker";
 import { useWarrantyOptions } from "@/hooks/useWarrantyOptions";
 import { openCartDrawer } from "@/lib/cart-events";
 import {
@@ -116,6 +116,10 @@ function buildSelectionSignature(selections: ConfiguratorBuild["selections"]): s
 
 function formatPickLabel({ option, qty }: SlotPick): string {
   return `${option.name} x ${qty}`;
+}
+
+function pickedWarrantyNotes(picks: SlotPick[]) {
+  return picks.flatMap(({ option }) => option.warrantyExclusionNotes ?? []);
 }
 
 type Props = {
@@ -864,6 +868,7 @@ export function ConfigurableProductView({ product }: Props) {
               currentProductId={currentPlatformId}
               currentLabel={displayLabel}
               currentPrice={state.basePrice}
+              warrantyNotes={state.cfg.warrantyExclusionNotes}
               defaultOpen
               onSelect={(p) => void onPlatformSelect(p)}
             />
@@ -885,6 +890,10 @@ export function ConfigurableProductView({ product }: Props) {
           ))}
           <WarrantyPicker
             options={warrantyOptions}
+            exclusionNotes={[
+              ...(state.cfg.warrantyExclusionNotes ?? []),
+              ...state.summary.flatMap(({ picks }) => pickedWarrantyNotes(picks)),
+            ]}
             loading={warrantyLoading}
             selectedTermId={warrantyTermId}
             onSelect={(opt) => setWarrantyTermId(opt?.termId ?? null)}
@@ -1200,6 +1209,7 @@ function PlatformPanel({
   currentProductId,
   currentLabel,
   currentPrice,
+  warrantyNotes,
   onSelect,
   defaultOpen = true,
 }: {
@@ -1207,6 +1217,7 @@ function PlatformPanel({
   currentProductId: string;
   currentLabel: string;
   currentPrice: number;
+  warrantyNotes?: string[];
   onSelect: (p: ConfiguratorPlatform) => void;
   defaultOpen?: boolean;
 }) {
@@ -1240,6 +1251,7 @@ function PlatformPanel({
               {plainText(selected?.shortDescription)}
             </p>
           )}
+          <WarrantyNotes notes={warrantyNotes} />
         </div>
         <div className="flex shrink-0 flex-col items-end gap-1">
           <span className="text-body-sm font-semibold tabular-nums text-foreground">
@@ -1459,6 +1471,7 @@ function SlotPanel({
           >
             {summaryLine}
           </p>
+          {!open && <WarrantyNotes notes={pickedWarrantyNotes(picks)} />}
           {lineOnRequest ? (
             <p className="mt-0.5 text-caption text-muted-foreground">
               * данный товар требует индивидуального просчета стоимости
@@ -1698,6 +1711,12 @@ function SlotPanel({
                       </div>
                     )}
                   </div>
+                  {active && (
+                    <WarrantyNotes
+                      notes={opt.warrantyExclusionNotes}
+                      className="mt-0 bg-primary/5 px-5 pb-3"
+                    />
+                  )}
                 </li>
               );
             })}
